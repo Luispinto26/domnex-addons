@@ -5,3 +5,6 @@ configuration:
   code:
     name: Código de instalação
     description: "Gerado na consola Domnex (Frota → Nova casa). Usa-se uma vez: o agente regista a casa e guarda o segredo sozinho."
+  log_level:
+    name: Registo
+    description: "normal: uma linha por envio, comando, mudança na ligação e problema, e um resumo de hora a hora. detalhado: também cada pedido à consola, ao Supervisor e ao cofre (método, código, tempo, bytes). O segredo e o código nunca aparecem."

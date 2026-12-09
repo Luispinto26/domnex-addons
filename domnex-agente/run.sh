@@ -25,6 +25,14 @@
 #   alguma coisa que conta mudou, e de 15 em 15 minutos de qualquer forma.
 #   É o que a página assistentes.domnex.pt mostra.
 #
+# O registo (desde a 0.6.0) diz o que sai, o que chega e como está a
+# ligação: uma linha por envio (inventário, painel com o que mudou, cópia),
+# por comando, por mudança de estado da ligação à consola, ao Supervisor e
+# ao Core, e um resumo de hora a hora. Os batimentos que passam não escrevem
+# nada, a não ser com a opção log_level em "detalhado", que junta uma linha
+# por pedido (método, destino, código, tempo, bytes — nunca cabeçalhos nem
+# corpos, que é onde vão o segredo, o token e o código).
+#
 # O uuid lê-se do próprio HA. O segredo nasce na consola: numa casa nova o
 # instalador escreve na configuração o código de instalação, e o agente
 # troca-o sozinho pelo segredo da casa (guarda-o em /data/secret, onde só o
@@ -58,10 +66,75 @@ CARTEIRO_TICKS="${DOMNEX_CARTEIRO:-10}"
 # PAINEL_REFRESH batimentos (15 min) manda-se de qualquer forma.
 PAINEL_TICKS="${DOMNEX_PAINEL:-1}"
 PAINEL_REFRESH="${DOMNEX_PAINEL_REFRESH:-15}"
-AGENT_VERSION="0.5.0"
+# O resumo no registo, de RESUMO_TICKS em RESUMO_TICKS batimentos (1 h).
+RESUMO_TICKS="${DOMNEX_RESUMO:-60}"
+AGENT_VERSION="0.6.0"
 STATE="$DATA/last_uploaded"
 
-log() { echo "[$(date '+%H:%M:%S')] $*"; }
+# O registo escreve no descritor 4, que o arranque abre como cópia do stdout
+# do contentor: assim uma linha escrita de dentro de um $(...) (o pedir, no
+# registo detalhado) vai para o registo e não para a variável de quem chama.
+# A data vai em cada linha: o registo do add-on atravessa dias.
+log() { echo "[$(date '+%d/%m %H:%M:%S')] $*" >&4; }
+
+# Só no registo detalhado.
+detalhe() {
+  [ "$DETALHE" != detalhado ] || log "$@"
+}
+
+# ── Medidas, para o registo ───────────────────────────────────────────────
+# Em sh puro, sem um processo por número: "0.212345" (segundos, do curl) →
+# "212 ms" ou "1,4 s"; bytes → "850 B", "12 KB", "4,2 MB", "1,23 GB";
+# segundos inteiros → "45 s", "3 min 12 s", "1 h 5 min". Nada de zeros à
+# esquerda numa conta: no sh, 012 é octal.
+duracao() {
+  _ds=${1%%.*}
+  case $_ds in '' | *[!0-9]*) echo "?"; return ;; esac
+  _df=${1#"$_ds"}
+  _df=${_df#.}000
+  _df=${_df%"${_df#???}"}
+  case $_df in *[!0-9]*) _df=000 ;; esac
+  _df=${_df#0}
+  _df=${_df#0}
+  _dms=$((_ds * 1000 + _df))
+  if [ "$_dms" -lt 1000 ]; then
+    echo "$_dms ms"
+  else
+    _dd=$(((_dms + 50) / 100))
+    echo "$((_dd / 10)),$((_dd % 10)) s"
+  fi
+}
+
+tamanho() {
+  case $1 in '' | *[!0-9]*) echo "?"; return ;; esac
+  if [ "$1" -lt 1024 ]; then
+    echo "$1 B"
+  elif [ "$1" -lt 1048576 ]; then
+    echo "$((($1 + 512) / 1024)) KB"
+  elif [ "$1" -lt 1073741824 ]; then
+    _tz=$((($1 * 10 + 524288) / 1048576))
+    echo "$((_tz / 10)),$((_tz % 10)) MB"
+  else
+    _tz=$((($1 * 100 + 536870912) / 1073741824))
+    printf '%d,%02d GB\n' $((_tz / 100)) $((_tz % 100))
+  fi
+}
+
+tempo() {
+  case $1 in '' | *[!0-9]*) echo "?"; return ;; esac
+  if [ "$1" -lt 60 ]; then
+    echo "$1 s"
+  elif [ "$1" -lt 3600 ]; then
+    echo "$(($1 / 60)) min $(($1 % 60)) s"
+  else
+    echo "$(($1 / 3600)) h $(($1 % 3600 / 60)) min"
+  fi
+}
+
+# "1 comando", "3 comandos".
+plural() {
+  if [ "$1" = 1 ]; then echo "1 $2"; else echo "$1 $3"; fi
+}
 
 # ── Pedidos ────────────────────────────────────────────────────────────────
 # O Supervisor responde 401/403 sem JSON, 502 enquanto o Core não está a
@@ -77,10 +150,96 @@ log() { echo "[$(date '+%H:%M:%S')] $*"; }
 # Esvazia-se com `true` e não com `:`: o `:` é um comando especial do sh, e
 # um redirecionamento que falhe nele (um /tmp sem espaço) mata a shell
 # inteira — aqui, o $(...) de quem chama, que ficava sem código nenhum.
+#
+# Desde a 0.6.0 o curl diz também o tempo, os bytes e, quando não houve
+# resposta, porquê (o código de saída e a mensagem dele). Vai para
+# $CORPO.w, ao lado do corpo: o motivo() lê-o para dizer "sem resposta: o
+# nome não se resolve" em vez de só "sem resposta", e o batimento para
+# dizer quanto demorou. (`{ …; } 2>/dev/null`: um /tmp cheio não pode
+# escrever no stderr.)
 pedir() {
   true > "$CORPO"
-  _codigo=$(curl -s -o "$CORPO" -w '%{http_code}' "$@" 2>/dev/null)
-  echo "${_codigo:-000}"
+  _w=$(curl -s -o "$CORPO" -w '%{http_code} %{time_total} %{size_upload} %{size_download} %{exitcode} %{errormsg}' "$@" 2>/dev/null)
+  _codigo=${_w%% *}
+  case $_codigo in [0-9][0-9][0-9]) ;; *) _codigo=000 ;; esac
+  { printf '%s\n' "$_w" > "$CORPO.w"; } 2>/dev/null
+  [ "$DETALHE" != detalhado ] || detalhe_pedido "$_codigo" "$_w" "$@"
+  echo "$_codigo"
+}
+
+# O n-ésimo campo do que o curl disse ($CORPO.w, ou o 2.º argumento): 1 o
+# código HTTP, 2 o tempo, 3 os bytes enviados, 4 os recebidos, 5 o código de
+# saída; 6 é a mensagem, até ao fim da linha.
+campo_w() {
+  _cw=${2-$(cat "$CORPO.w" 2>/dev/null)}
+  if [ "$1" = 6 ]; then
+    printf '%s' "$_cw" | cut -d' ' -f6- | tr -d '\r\n' | head -c 200
+  else
+    printf '%s' "$_cw" | cut -d' ' -f"$1"
+  fi
+}
+
+# Porque é que um pedido ficou sem resposta, pelo código de saída do curl,
+# com as causas que se veem numa casa: sem DNS, sem rede, demora, a hora
+# do Pi errada (um Pi sem relógio próprio arranca no passado, e o
+# certificado da consola ainda "não é válido").
+erro_curl() {
+  _ex=$(campo_w 5 "$@")
+  _em=$(campo_w 6 "$@")
+  case $_ex in
+    '' | *[!0-9]* | 0) return 0 ;;
+    5 | 6) _ep="o nome não se resolve (DNS)" ;;
+    7) _ep="a ligação foi recusada ou a rede não chega lá" ;;
+    28) _ep="não respondeu a tempo" ;;
+    35 | 51 | 53 | 54 | 58 | 59 | 60 | 66 | 77 | 80 | 82 | 83 | 90 | 91)
+      _ep="problema no TLS ou no certificado (a hora do Pi está certa?)" ;;
+    52) _ep="a ligação fechou sem resposta" ;;
+    55 | 56) _ep="a ligação caiu a meio" ;;
+    *) _ep="" ;;
+  esac
+  if [ -n "$_ep" ]; then
+    echo "$_ep — curl $_ex${_em:+: $_em}"
+  else
+    echo "curl $_ex${_em:+: $_em}"
+  fi
+}
+
+# Uma linha por pedido, no registo detalhado: o método, a quem (consola,
+# Supervisor, cofre), o caminho sem a query (o URL do cofre é assinado — a
+# assinatura não vai para o registo) e com o uuid encurtado, o código, o
+# tempo e os bytes. Nunca os cabeçalhos nem os corpos: é lá que vão o
+# segredo, o token do Supervisor e o código de instalação. O URL é sempre o
+# último argumento (relay, sup, registar e o PUT do carteiro põem-no lá).
+detalhe_pedido() {
+  _dc=$1
+  _dw=$2
+  shift 2
+  _dm=GET
+  _dant=""
+  _du=""
+  for _da in "$@"; do
+    case $_dant in
+      -X) _dm=$_da ;;
+      -T) _dm=PUT ;;
+      -d | --data-binary) [ "$_dm" != GET ] || _dm=POST ;;
+    esac
+    _dant=$_da
+    _du=$_da
+  done
+  _du=${_du%%\?*}
+  case $_du in
+    "$RELAY"*) _dq="consola ${_du#"$RELAY"}" ;;
+    "$SUP"*) _dq="Supervisor ${_du#"$SUP"}" ;;
+    */*/*/*) _dq=${_du#*://}; _dq="cofre /${_dq#*/}" ;;
+    *) _dq="cofre" ;;
+  esac
+  [ -z "$UUID" ] || _dq=$(printf '%s' "$_dq" | sed "s/$UUID/<casa>/g")
+  if [ "$_dc" = 000 ]; then
+    _dr="sem resposta: $(erro_curl "$_dw")"
+  else
+    _dr=$_dc
+  fi
+  log "  $_dm $_dq → $_dr ($(duracao "$(campo_w 2 "$_dw")"), ↑ $(tamanho "$(campo_w 3 "$_dw")"), ↓ $(tamanho "$(campo_w 4 "$_dw")"))"
 }
 
 # Ao Supervisor (e ao Core, pelo proxy /core/api dele), com o token do
@@ -117,13 +276,19 @@ mensagem_erro() {
   printf '%s' "$_m" | tr '\r\n\t' '   ' | head -c 300 | sed 's/  */ /g; s/^ //; s/ $//'
 }
 
-# O porquê de uma falha, para as mensagens: "502: Bad Gateway", "sem resposta".
+# O porquê de uma falha, para as mensagens: "502: Bad Gateway", "sem
+# resposta: o nome não se resolve (DNS) — curl 6: …".
 motivo() {
   _m=$(mensagem_erro)
   if [ "$1" = "000" ]; then
-    echo "sem resposta"
+    _mc=$(erro_curl)
+    echo "sem resposta${_mc:+: $_mc}"
   elif [ -n "$_m" ]; then
-    echo "$1: $_m"
+    # O proxy do Supervisor já escreve "502: Bad Gateway" no corpo.
+    case $_m in
+      "$1"*) echo "$_m" ;;
+      *) echo "$1: $_m" ;;
+    esac
   else
     echo "$1"
   fi
@@ -133,9 +298,14 @@ motivo() {
 # O segredo das opções ganha sempre: é o que o operador escreveu à mão, e
 # escrevê-lo é também a forma de o substituir. Sem ele, vale o que o registo
 # guardou em $DATA/secret.
+# SEGREDO_ORIGEM diz no arranque de onde veio — nunca o segredo em si.
 ler_segredo() {
   SECRET=$(jq -r '.secret // empty' "$DATA/options.json" 2>/dev/null)
-  [ -n "$SECRET" ] || SECRET=$(cat "$DATA/secret" 2>/dev/null)
+  SEGREDO_ORIGEM="o das opções do add-on"
+  if [ -z "$SECRET" ]; then
+    SECRET=$(cat "$DATA/secret" 2>/dev/null)
+    SEGREDO_ORIGEM="o que o registo guardou em $DATA/secret"
+  fi
 }
 
 # Troca o código de instalação pelo segredo da casa. O relay trava ao fim de
@@ -247,6 +417,7 @@ receber() {
       ;;
   esac
   log "Comando #$_cid recebido: $(descrever "$_cf")."
+  N_CMD=$((N_CMD + 1))
   # Um trabalho acaba sempre por apagar o command.json antes de sair; se já
   # não corre e o ficheiro está lá, morreu a meio (o sistema matou-o, por
   # falta de memória, por exemplo). Sem isto a fila ficava presa em "outro
@@ -309,8 +480,10 @@ ler_comando() {
 # ficava em "outro comando em curso".
 terminar() {
   _tt=$(mktemp "$DATA/result.XXXXXX" 2>/dev/null)
-  if [ -z "$_tt" ] || ! jq -nc --argjson id "$ID" --argjson ok "$1" --arg m "$2" --arg v "${3:-}" \
-    '{id: $id, ok: $ok, message: $m, installed_version: (if $v == "" then null else $v end)}' > "$_tt" 2>/dev/null \
+  # O tipo fica só cá dentro (para o registo dizer porque sai o inventário a
+  # seguir); à consola vão só ok, message e installed_version.
+  if [ -z "$_tt" ] || ! jq -nc --argjson id "$ID" --argjson ok "$1" --arg m "$2" --arg v "${3:-}" --arg tipo "$TIPO" \
+    '{id: $id, ok: $ok, message: $m, installed_version: (if $v == "" then null else $v end), tipo: $tipo}' > "$_tt" 2>/dev/null \
     || ! mv "$_tt" "$DATA/result.json"; then
     [ -z "$_tt" ] || rm -f "$_tt"
     log "Não consegui gravar o resultado do comando #$ID em $DATA — vai direto à consola."
@@ -566,7 +739,7 @@ executar() {
     inventory) terminar true "Inventário pedido; segue logo a seguir a esta resposta." ;;
     *) terminar false "Tipo de comando desconhecido: $TIPO." ;;
   esac
-  rm -f "$CORPO"
+  rm -f "$CORPO" "$CORPO.w"
 }
 
 # E4. Havia um comando em curso quando o agente parou. Um update retoma só
@@ -579,7 +752,7 @@ retomar() {
   case $ID in
     '' | *[!0-9]*)
       log "O comando em curso em $DATA/command.json não tem id válido — apagado."
-      rm -f "$DATA/command.json" "$CORPO"
+      rm -f "$DATA/command.json" "$CORPO" "$CORPO.w"
       return
       ;;
   esac
@@ -587,7 +760,7 @@ retomar() {
   # comando acabou, e o resultado segue no batimento. Retomá-lo escrevia
   # por cima dele (um "Concluído" no lugar de uma falha, por exemplo).
   if [ "$(jq -r '.id // empty' "$DATA/result.json" 2>/dev/null)" = "$ID" ]; then
-    rm -f "$DATA/command.json" "$CORPO"
+    rm -f "$DATA/command.json" "$CORPO" "$CORPO.w"
     return
   fi
   log "A retomar o comando #$ID ($TIPO), que estava em curso quando o agente parou."
@@ -596,7 +769,7 @@ retomar() {
     reboot) confirmar_reboot ;;
     *) terminar true "Concluído; o agente reiniciou entretanto." ;;
   esac
-  rm -f "$CORPO"
+  rm -f "$CORPO" "$CORPO.w"
 }
 
 # Entrega o resultado do último comando. O ficheiro só se apaga quando o
@@ -614,6 +787,7 @@ entregar_resultado() {
       ;;
   esac
   _ecorpo=$(jq -c '{ok: (.ok == true), message, installed_version}' "$DATA/result.json" 2>/dev/null)
+  _etipo=$(jq -r '.tipo // empty' "$DATA/result.json" 2>/dev/null)
   _eh=$(relay "/agent/$UUID/commands/$_eid" -m 15 -X POST -H "content-type: application/json" -d "$_ecorpo")
   case $_eh in
     2?? | 404 | 409)
@@ -622,6 +796,7 @@ entregar_resultado() {
       [ "$(jq -r '.id // empty' "$DATA/result.json" 2>/dev/null)" != "$_eid" ] || rm -f "$DATA/result.json"
       case $_eh in
         404 | 409) log "O relay já não esperava o resultado do comando #$_eid ($_eh)." ;;
+        *) log "Resultado do comando #$_eid entregue à consola." ;;
       esac
       RESULTADO_ERRO=""
       # Depois de qualquer comando, o inventário: é assim que a consola vê
@@ -632,9 +807,16 @@ entregar_resultado() {
       INV_AT=$TICK
       PAINEL_AT=$TICK
       PAINEL_COMPLETO=0
+      if [ "$_etipo" = inventory ]; then
+        INV_MOTIVO="pedido pela consola, comando #$_eid"
+      else
+        INV_MOTIVO="depois do comando #$_eid"
+      fi
+      PAINEL_MOTIVO=$INV_MOTIVO
       ;;
     *)
       [ "$_eh" = "$RESULTADO_ERRO" ] || log "O resultado do comando #$_eid não foi entregue ($(motivo "$_eh")) — fica guardado e tenta no batimento seguinte."
+      N_FALHAS=$((N_FALHAS + 1))
       RESULTADO_ERRO=$_eh
       ;;
   esac
@@ -690,10 +872,11 @@ enviar_inventario() {
   _ih=$(sup /core/api/config/config_entries/entry -m 30)
   case $_ih in
     2??)
+      core_voltou
       jq -c 'if type == "array" then [.[] | objects | {domain, state, source, disabled_by}] else null end' \
         "$CORPO" > "$_d/entries" 2>/dev/null || echo null > "$_d/entries"
       ;;
-    502 | 503 | 504 | 000) _core_em_baixo=1; echo null > "$_d/entries" ;;
+    502 | 503 | 504 | 000) core_em_baixo "$_ih"; _core_em_baixo=1; echo null > "$_d/entries" ;;
     *) echo null > "$_d/entries" ;;
   esac
   echo null > "$_d/updates"
@@ -758,16 +941,26 @@ enviar_inventario() {
     return 3
   fi
 
+  # O que vai, numa linha, para o registo: as versões e as contagens.
+  _iresumo=$(jq -r 'def n(f): (f | if type == "array" then length else "?" end);
+    "HA \(.system.core.version // "?"), SO \(.system.os.version // "?"), Supervisor \(.system.supervisor.version // "?")"
+    + " · \(n(.addons)) add-ons · \(n(.integrations)) integrações"
+    + " · \(n(.updates | if type == "array" then map(select(.state == "on")) else . end)) atualizações pendentes"
+    + " · \(n(.usb)) USB"' "$_d/inventario" 2>/dev/null)
+  _ibytes=$({ wc -c < "$_d/inventario"; } 2>/dev/null | tr -d ' ')
   _ih=$(relay "/agent/$UUID/inventory" -m 60 -X POST -H "content-type: application/json" --data-binary "@$_d/inventario")
   rm -rf "$_d"
   case $_ih in
     2??)
       INV_ERRO=""
+      N_INV=$((N_INV + 1))
+      log "Inventário enviado ($INV_MOTIVO): $_iresumo · $(tamanho "$_ibytes")."
       return 0
       ;;
     429 | 5?? | 000)
       [ "$_ih" = "$INV_ERRO" ] || log "Inventário não entregue ($(motivo "$_ih")) — tenta no batimento seguinte."
       INV_ERRO=$_ih
+      N_FALHAS=$((N_FALHAS + 1))
       return 1
       ;;
     *)
@@ -775,9 +968,26 @@ enviar_inventario() {
       # próximo inventário, em vez de mandar o mesmo de minuto a minuto.
       [ "$_ih" = "$INV_ERRO" ] || log "Inventário não entregue ($(motivo "$_ih")) — tenta no próximo inventário."
       INV_ERRO=$_ih
+      N_FALHAS=$((N_FALHAS + 1))
       return 3
       ;;
   esac
+}
+
+# O Core em baixo (o proxy /core/api do Supervisor responde 502 enquanto o
+# Core não corre: a arrancar, a atualizar, parado) diz-se uma vez, e outra
+# vez quando volta — o inventário e o painel esperam os dois por ele, não
+# precisam de uma linha cada um a cada tentativa.
+core_em_baixo() {
+  [ -z "$CORE_EM_BAIXO" ] || return 0
+  CORE_EM_BAIXO=$(date +%s)
+  log "O Core do Home Assistant não responde ($(motivo "$1")) — o inventário e o painel esperam por ele e tentam de 5 em 5 batimentos."
+}
+
+core_voltou() {
+  [ -n "$CORE_EM_BAIXO" ] || return 0
+  log "O Core do Home Assistant voltou a responder, ao fim de $(tempo $(($(date +%s) - CORE_EM_BAIXO)))."
+  CORE_EM_BAIXO=""
 }
 
 # ── O painel ──────────────────────────────────────────────────────────────
@@ -884,8 +1094,9 @@ enviar_painel() {
   molde_painel | jq -Rsc '{template: .}' > "$_d/molde"
   _ph=$(sup /core/api/template -m 30 -X POST -H "content-type: application/json" --data-binary "@$_d/molde")
   case $_ph in
-    2??) ;;
+    2??) core_voltou ;;
     502 | 503 | 504 | 000)
+      core_em_baixo "$_ph"
       rm -rf "$_d"
       return 2
       ;;
@@ -903,57 +1114,273 @@ enviar_painel() {
     return 3
   fi
   _phash=$(jq -c 'del(.gerado_ha)
-    | .sistema |= (if type == "object" then del(.cpu_core, .mem_core, .cpu_sup, .mem_sup) else . end)
+    | .sistema |= (if type == "object" then del(.cpu_core, .mem_core, .cpu_sup, .mem_sup, .hub_temp) else . end)
     | .disp |= (if type == "array" then map(if type == "object" then del(.lqi, .rssi, .t, .up) else . end) else . end)
     | (.auto, .scripts, .cenas) |= (if type == "array" then map(if type == "object" then del(.ult, .cor) else . end) else . end)' \
     "$_d/painel" 2>/dev/null | sha256sum | cut -c1-64)
   if [ "$_phash" = "$PAINEL_HASH" ] && [ "$TICK" -lt "$PAINEL_COMPLETO" ]; then
+    detalhe "Painel avaliado: sem mudanças, não vai (o completo vai daqui a $((PAINEL_COMPLETO - TICK)) batimentos)."
     rm -rf "$_d"
     return 0
   fi
   jq -c --arg agent "$AGENT_VERSION" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
     '{agent: $agent, collected_at: $at, painel: .}' "$_d/painel" > "$_d/corpo" 2>/dev/null
+  _pbytes=$({ wc -c < "$_d/corpo"; } 2>/dev/null | tr -d ' ')
   _ph=$(relay "/agent/$UUID/painel" -m 30 -X POST -H "content-type: application/json" --data-binary "@$_d/corpo")
-  rm -rf "$_d"
   case $_ph in
     2??)
+      # O registo compara com o último entregue, que fica guardado para a
+      # vez seguinte (em /tmp: muda-se a cada envio, não vale gastar o cartão).
+      painel_registo "$_d/painel" "$_phash" "$_pbytes"
+      { mv -f "$_d/painel" "$PAINEL_ULTIMO"; } 2>/dev/null
       PAINEL_HASH=$_phash
       PAINEL_COMPLETO=$((TICK + PAINEL_REFRESH))
       PAINEL_ERRO=""
-      return 0
+      PAINEL_MOTIVO=""
+      _pr=0
       ;;
     429 | 5?? | 000)
       [ "$_ph" = "$PAINEL_ERRO" ] || log "Painel não entregue ($(motivo "$_ph")) — tenta no batimento seguinte."
       PAINEL_ERRO=$_ph
-      return 1
+      N_FALHAS=$((N_FALHAS + 1))
+      _pr=1
       ;;
     *)
       [ "$_ph" = "$PAINEL_ERRO" ] || log "Painel não entregue ($(motivo "$_ph")) — tenta no próximo envio completo."
       PAINEL_ERRO=$_ph
-      return 3
+      N_FALHAS=$((N_FALHAS + 1))
+      _pr=3
       ;;
   esac
+  rm -rf "$_d"
+  return $_pr
+}
+
+# Uma linha por painel entregue: porquê (o primeiro, mudou, pedido pela
+# consola) e o que leva, em contagens. Quando mudou, a seguir uma linha por
+# mudança (até 12), comparada com o último entregue e só no que conta para
+# "mudou". O envio completo de 15 em 15 batimentos, sem mudanças, só aparece
+# no registo detalhado (no normal conta no resumo de hora a hora).
+painel_registo() {
+  _gresumo=$(jq -r "$(jq_painel_resumo)" "$1" 2>/dev/null)
+  _gq=$(tamanho "$3")
+  if [ -z "$PAINEL_HASH" ]; then
+    N_PAINEL_COMPLETO=$((N_PAINEL_COMPLETO + 1))
+    log "Painel enviado (o primeiro desde o arranque${PAINEL_MOTIVO:+; $PAINEL_MOTIVO}): $_gresumo · $_gq."
+  elif [ "$2" != "$PAINEL_HASH" ]; then
+    N_PAINEL_MUDOU=$((N_PAINEL_MUDOU + 1))
+    log "Painel enviado (mudou${PAINEL_MOTIVO:+; $PAINEL_MOTIVO}): $_gresumo · $_gq."
+    jq -rn --slurpfile a "$PAINEL_ULTIMO" --slurpfile b "$1" "$(jq_painel_mudancas)" 2>/dev/null \
+      | while IFS= read -r _gl; do log "   · $_gl"; done
+  elif [ -n "$PAINEL_MOTIVO" ]; then
+    N_PAINEL_COMPLETO=$((N_PAINEL_COMPLETO + 1))
+    log "Painel completo enviado ($PAINEL_MOTIVO), sem mudanças: $_gresumo · $_gq."
+  else
+    N_PAINEL_COMPLETO=$((N_PAINEL_COMPLETO + 1))
+    detalhe "Painel completo enviado (de $PAINEL_REFRESH em $PAINEL_REFRESH batimentos), sem mudanças: $_gresumo · $_gq."
+  fi
+}
+
+# O resumo de um painel: quantos equipamentos (e quantos pedem atenção — os
+# mesmos limites da ficha da casa na consola: pilha fraca abaixo de 20 %),
+# automações, scripts, cenários e atualizações pendentes.
+jq_painel_resumo() {
+  cat <<'EOF'
+def arr(f): (f | if type == "array" then map(objects) else [] end);
+def pl(n; s; p): "\(n) \(if n == 1 then s else p end)";
+arr(.disp) as $d
+| [ ($d | map(select(.e == "off")) | length | select(. > 0) | "\(.) sem ligação"),
+    ($d | map(select(.e == "parcial")) | length | select(. > 0) | "\(.) com entidades indisponíveis"),
+    ($d | map(select((.bat | numbers) < 20)) | length | select(. > 0) | "\(.) com pilha fraca"),
+    ($d | map(select(.fwn != null)) | length | select(. > 0) | "\(.) com firmware novo"),
+    ($d | map(select(.rr == true)) | length | select(. > 0) | "\(.) a pedir reinício"),
+    ($d | map(select(.sa == true)) | length | select(. > 0) | "\(.) em sobreaquecimento") ] as $x
+| pl($d | length; "equipamento"; "equipamentos")
+  + (if $x == [] then "" else " (" + ($x | join(", ")) + ")" end)
+  + " · " + pl(arr(.auto) | length; "automação"; "automações")
+  + ", " + pl(arr(.scripts) | length; "script"; "scripts")
+  + ", " + pl(arr(.cenas) | length; "cenário"; "cenários")
+  + (arr(.atualizacoes) | length | if . > 0 then " · " + pl(.; "atualização pendente"; "atualizações pendentes") else "" end)
+| gsub("[[:cntrl:]]"; " ")
+EOF
+}
+
+# O que mudou entre o último painel entregue ($a) e este ($b), uma mudança
+# por linha, só nos campos que contam (os mesmos do hash: nada de CPU,
+# memória, sinal, temperaturas, tempo a funcionar, nem da última vez que as
+# automações correram). Os equipamentos reconhecem-se por nome, divisão,
+# rede e modelo; as atualizações, automações, scripts e cenários pelo nome.
+# Até 12 linhas, e quantas ficaram de fora.
+jq_painel_mudancas() {
+  cat <<'EOF'
+def arr(f): (f | if type == "array" then map(objects) else [] end);
+def obj(f): (f | if type == "object" then . else {} end);
+def v(x): if x == null then "—" elif x == true then "sim" elif x == false then "não" else (x | tostring) end;
+def quando(x): if (x | type) == "string" and (x | length) >= 16 then x[8:10] + "/" + x[5:7] + " " + x[11:16] else v(x) end;
+def estado(d): if d.e == "off" then "sem ligação" + (if d.desde then " desde \(d.desde)" else "" end)
+  elif d.e == "parcial" then "parcial (\(d.un) de \(d.tot) indisponíveis)"
+  elif d.e == "ok" then "ligado" else v(d.e) end;
+def rotulo: (.n // "?" | tostring) + (if (.a // "") != "" then " (\(.a))" else "" end);
+def chave: "\(.n)|\(.a)|\(.r)|\(.m)";
+def porchave(l; k): reduce l[] as $i ({}; .[$i | k] = $i);
+def est(t; e):
+  if e == "unavailable" then "indisponível"
+  elif t == "a" then (if e == "on" then "ligada" elif e == "off" then "desligada" else v(e) end)
+  elif t == "s" then (if e == "on" then "a correr" elif e == "off" then "parado" else v(e) end)
+  else (if e == "ok" then "disponível" else v(e) end) end;
+def grupo(nome; novo; apagado; t; a; b):
+  porchave(arr(a); .n | tostring) as $x | porchave(arr(b); .n | tostring) as $y
+  | [ $x | keys[] | select($y[.] == null) | "\(nome) \(apagado): \(.)" ]
+  + [ $y | keys[] | select($x[.] == null) | "\(nome) \(novo): \(.) (\(est(t; $y[.].e)))" ]
+  + [ $y | keys[] | select($x[.] != null) | . as $n | $x[$n] as $p | $y[$n] as $q
+      | [ (select($p.e != $q.e) | "\(est(t; $p.e)) → \(est(t; $q.e))"),
+          (select($p.modo != $q.modo) | "modo \(v($p.modo)) → \(v($q.modo))") ]
+      | select(length > 0) | "\(nome) \($n): \(join("; "))" ];
+$a[0] as $A | $b[0] as $B
+| obj($A.sistema) as $sa | obj($B.sistema) as $sb
+| obj($A.backup) as $ka | obj($B.backup) as $kb
+| porchave(arr($A.disp); chave) as $da | porchave(arr($B.disp); chave) as $db
+| porchave(arr($A.atualizacoes); .n | tostring) as $ua | porchave(arr($B.atualizacoes); .n | tostring) as $ub
+| ( [ (["ha", "HA"], ["os", "SO"], ["sup", "Supervisor"]) as [$k, $nome]
+      | select($sa[$k] != $sb[$k]) | "\($nome): \(v($sa[$k])) → \(v($sb[$k]))" ]
+  + [ (select($sa.alimentacao != $sb.alimentacao) | "Alimentação do Pi: \(v($sa.alimentacao)) → \(v($sb.alimentacao))"),
+      (select($sa.disco_livre_gb != $sb.disco_livre_gb) | "Disco livre: \(v($sa.disco_livre_gb)) → \(v($sb.disco_livre_gb)) GB"),
+      (select($sa.disco_pct != $sb.disco_pct) | "Disco usado: \(v($sa.disco_pct)) → \(v($sb.disco_pct)) %"),
+      (if $ka.ultimo_ok != $kb.ultimo_ok then "Cópia do HA concluída: \(quando($kb.ultimo_ok))"
+       elif $ka.ultima_tentativa != $kb.ultima_tentativa then "Cópia do HA tentada às \(quando($kb.ultima_tentativa)) (a última bem-sucedida continua a de \(quando($kb.ultimo_ok)))"
+       else empty end) ]
+  + [ $da | keys[] | select($db[.] == null) | "Equipamento retirado: \($da[.] | rotulo)" ]
+  + [ $db | keys[] | select($da[.] == null) | "Equipamento novo: \($db[.] | rotulo) — \(estado($db[.]))" ]
+  + [ $db | keys[] | select($da[.] != null) | $da[.] as $x | $db[.] as $y
+      | [ (select($x.e != $y.e or $x.un != $y.un or $x.tot != $y.tot or $x.desde != $y.desde) | "\(estado($x)) → \(estado($y))"),
+          (select($x.bat != $y.bat) | "pilha \(v($x.bat)) → \(v($y.bat)) %"),
+          (select($x.fw != $y.fw) | "firmware \(v($x.fw)) → \(v($y.fw))"),
+          (select($x.fwn != $y.fwn) | if $y.fwn != null then "firmware novo disponível: \($y.fwn)" else "já sem firmware novo pendente" end),
+          (select($x.ue != $y.ue) | if $y.ue == true then "passou a ter atualizações pelo HA" else "deixou de ter atualizações pelo HA" end),
+          (select($x.rr != $y.rr) | if $y.rr == true then "pede reinício" else "já não pede reinício" end),
+          (select($x.sa != $y.sa) | if $y.sa == true then "em SOBREAQUECIMENTO" else "já sem sobreaquecimento" end),
+          (select($x.cl != $y.cl) | "Shelly Cloud " + (if $y.cl == true then "ligado" elif $y.cl == false then "desligado" else "—" end)),
+          (select($x.fil != $y.fil) | "filtro \(v($x.fil)) → \(v($y.fil))") ]
+      | select(length > 0) | "\($y | rotulo): \(join("; "))" ]
+  + [ $ub | keys[] | select($ua[.] == null) | $ub[.] as $y | "Atualização disponível: \($y.n) \(v($y.de)) → \(v($y.para))" ]
+  + [ $ua | keys[] | select($ub[.] == null) | "Atualização já não pendente (instalada ou ignorada): \(.)" ]
+  + [ $ub | keys[] | select($ua[.] != null) | $ua[.] as $x | $ub[.] as $y
+      | select($x.de != $y.de or $x.para != $y.para) | "Atualização de \($y.n): agora \(v($y.de)) → \(v($y.para))" ]
+  + grupo("Automação"; "nova"; "apagada"; "a"; $A.auto; $B.auto)
+  + grupo("Script"; "novo"; "apagado"; "s"; $A.scripts; $B.scripts)
+  + grupo("Cenário"; "novo"; "apagado"; "c"; $A.cenas; $B.cenas)
+  ) as $linhas
+| if $linhas == [] then "mudaram dados que este resumo não detalha"
+  else ($linhas[0:12][]), (if ($linhas | length) > 12 then "… e mais \(($linhas | length) - 12)" else empty end) end
+| gsub("[[:cntrl:]]"; " ")
+EOF
 }
 
 # ── O batimento ───────────────────────────────────────────────────────────
+# O estado da ligação à consola diz-se quando muda, e não a cada batimento:
+# "Ligado" no primeiro que passa, "Sem ligação (porquê)" no primeiro que
+# falha (e outra vez se o porquê mudar), "reposta ao fim de …" quando volta.
+# O resumo de hora a hora diz quantos passaram.
+ligacao_ok() {
+  N_BAT_OK=$((N_BAT_OK + 1))
+  if [ "$BAT_FALHAS" -gt 0 ]; then
+    _lp=$(plural "$BAT_FALHAS" "batimento falhado" "batimentos falhados")
+    _lt=$(tempo $(($(date +%s) - FALHA_DESDE)))
+    if [ -n "$LIGADO" ]; then
+      log "Ligação à consola reposta ao fim de $_lt ($_lp)."
+    else
+      log "Ligado à consola ao fim de $_lt ($_lp): batimento aceite em $(duracao "$(campo_w 2)")."
+    fi
+  elif [ -z "$LIGADO" ]; then
+    log "Ligado à consola: batimento aceite em $(duracao "$(campo_w 2)")."
+  fi
+  LIGADO=1
+  BAT_FALHAS=0
+  LIGACAO_ERRO=""
+}
+
+ligacao_falhou() {
+  N_BAT_FALHA=$((N_BAT_FALHA + 1))
+  BAT_FALHAS=$((BAT_FALHAS + 1))
+  [ "$BAT_FALHAS" -gt 1 ] || FALHA_DESDE=$(date +%s)
+  # O mesmo motivo é o mesmo código HTTP e o mesmo erro do curl (a mensagem
+  # do curl traz milissegundos, muda sempre).
+  _lk="$1/$(campo_w 5)"
+  [ "$_lk" != "$LIGACAO_ERRO" ] || return 0
+  _lm=$(motivo "$1")
+  case $1 in
+    403) _ld=" O relay não aceita o segredo desta casa: foi revogado ou substituído na consola (vê a ficha da casa)." ;;
+    429) _ld=" A consola está a travar pedidos desta casa." ;;
+    5??) _ld=" O problema é do lado da consola, não da casa." ;;
+    *) _ld="" ;;
+  esac
+  if [ "$BAT_FALHAS" = 1 ]; then
+    log "Sem ligação à consola ($_lm) — tenta a cada batimento.$_ld"
+  else
+    log "Continua sem ligação à consola, agora por outro motivo ($_lm).$_ld"
+  fi
+  LIGACAO_ERRO=$_lk
+}
+
+# Uma linha de hora a hora com o que se passou: batimentos aceites, painéis
+# e inventários enviados, comandos, cópias e entregas falhadas. Serve também
+# de sinal de vida no registo de uma casa onde não acontece nada.
+resumo() {
+  [ -n "$SECRET" ] || return 0
+  if [ $((RESUMO_TICKS * TICK_SECONDS)) = 3600 ]; then
+    _rq="Na última hora"
+  else
+    _rq="Nos últimos $RESUMO_TICKS batimentos"
+  fi
+  _rp=$((N_PAINEL_MUDOU + N_PAINEL_COMPLETO))
+  _rf=""
+  [ "$N_FALHAS" = 0 ] || _rf=" · $(plural "$N_FALHAS" "entrega falhada" "entregas falhadas")"
+  log "$_rq: $N_BAT_OK de $((N_BAT_OK + N_BAT_FALHA)) batimentos aceites · painel enviado ${_rp}× ($N_PAINEL_MUDOU com mudanças) · $(plural "$N_INV" inventário inventários) · $(plural "$N_CMD" comando comandos) · $(plural "$N_COPIAS" "cópia entregue" "cópias entregues")$_rf."
+  N_BAT_OK=0
+  N_BAT_FALHA=0
+  N_PAINEL_MUDOU=0
+  N_PAINEL_COMPLETO=0
+  N_INV=0
+  N_CMD=0
+  N_COPIAS=0
+  N_FALHAS=0
+}
+
 batimento() {
   # A versão vem do Supervisor a cada batimento — é ele que sabe também
   # qual é a mais recente disponível, e é isso que acende o "→ nova" na
   # consola. Se o Supervisor não responder, bate-se na mesma sem versão:
   # o relay guarda a última conhecida e o sinal de vida continua.
+  # Que o Supervisor deixou de responder (e quando volta) diz-se uma vez.
   VER=""
   LATEST=""
-  if _binfo=$(sup_dados /core/info); then
+  _bsh=$(sup /core/info)
+  _binfo=""
+  case $_bsh in
+    2??) _binfo=$(jq -ce '.data | objects' "$CORPO" 2>/dev/null) ;;
+  esac
+  if [ -n "$_binfo" ]; then
     VER=$(printf '%s' "$_binfo" | jq -r '.version // empty' 2>/dev/null)
     LATEST=$(printf '%s' "$_binfo" | jq -r '.version_latest // empty' 2>/dev/null)
+    if [ -n "$SUP_ERRO" ]; then
+      log "O Supervisor voltou a responder (HA ${VER:-?})."
+      SUP_ERRO=""
+    fi
+  else
+    [ -n "$SUP_ERRO" ] || log "O Supervisor não deu a versão do HA ($(motivo "$_bsh")) — o batimento vai sem ela, e o resto que depende dele espera."
+    SUP_ERRO=1
   fi
   # O "agent" diz ao relay que este agente executa comandos da fila; sem
   # ele, o relay responde como aos agentes 0.2 (só o recado antigo).
   _bcorpo=$(jq -nc --arg version "$VER" --arg latest "$LATEST" --arg agent "$AGENT_VERSION" \
     '{version: $version, latest: $latest, agent: $agent}')
-  case $(relay "/agent/$UUID/heartbeat" -m 15 -X POST -H "content-type: application/json" -d "$_bcorpo") in
-    2??) ;;
-    *) return 1 ;;
+  _bh=$(relay "/agent/$UUID/heartbeat" -m 15 -X POST -H "content-type: application/json" -d "$_bcorpo")
+  case $_bh in
+    2??) ligacao_ok ;;
+    *)
+      ligacao_falhou "$_bh"
+      return 1
+      ;;
   esac
   CMD=$(jq -r '.command // empty' "$CORPO" 2>/dev/null)
   # Os comandos novos copiam-se já para um ficheiro à parte: a resposta a
@@ -985,9 +1412,11 @@ batimento() {
 }
 
 # ── Arranque ──────────────────────────────────────────────────────────────
+exec 4>&1
 log "Domnex Agente $AGENT_VERSION a arrancar."
 CORPO=$(mktemp)
 NOVOS=$(mktemp)
+PAINEL_ULTIMO=$(mktemp)
 
 # As opções do add-on chegam sempre em /data/options.json — era daí que o
 # bashio as lia. Lê-se com jq, que já é preciso para o resto, e assim o
@@ -995,20 +1424,44 @@ NOVOS=$(mktemp)
 ler_segredo
 CODIGO_INST=$(jq -r '.code // empty' "$DATA/options.json" 2>/dev/null)
 UUID=$(jq -r '.data.uuid // empty' "$CONF/.storage/core.uuid" 2>/dev/null)
+DETALHE=$(jq -r '.log_level // empty' "$DATA/options.json" 2>/dev/null)
+[ "$DETALHE" = detalhado ] || DETALHE=normal
 
-if [ -z "$SECRET" ] && [ -z "$CODIGO_INST" ]; then
-  log "Sem segredo nem código de instalação — gera um código na consola (Frota → Nova casa) e escreve-o na configuração."
-elif [ -z "$SECRET" ]; then
+# O que o agente vai fazer, para quem lê o registo saber o que esperar: a
+# que consola fala, que casa é (o uuid é o da ficha /admin/casa/<uuid>), de
+# onde veio o segredo (nunca o segredo), o nível do registo e os ritmos.
+log "Consola: $RELAY · casa ${UUID:-?}."
+if [ -n "$SECRET" ]; then
+  log "Segredo: $SEGREDO_ORIGEM."
+elif [ -n "$CODIGO_INST" ]; then
   log "Sem segredo: a registar a casa na consola com o código de instalação."
+else
+  log "Sem segredo nem código de instalação — gera um código na consola (Frota → Nova casa) e escreve-o na configuração."
 fi
 if [ -z "$UUID" ]; then
   log "Não consegui ler o uuid da casa em $CONF/.storage/core.uuid."
 fi
+if [ "$DETALHE" = detalhado ]; then
+  log "Registo detalhado: além do normal, uma linha por pedido à consola, ao Supervisor e ao cofre, e cada avaliação do painel."
+else
+  log "Registo normal: uma linha por envio, comando, mudança na ligação e problema, e um resumo de hora a hora. Para ver cada pedido, muda a opção Registo para detalhado."
+fi
+log "Ritmo: batimento a cada ${TICK_SECONDS} s; painel avaliado a cada $(plural "$PAINEL_TICKS" batimento batimentos) e enviado quando muda (completo a cada $PAINEL_REFRESH); inventário a cada 60; cópias a cada $CARTEIRO_TICKS."
 
+# Havia um comando em curso quando o agente parou. Se o resultado dele já
+# está gravado, acabou: só falta entregá-lo, e o command.json apaga-se já,
+# antes de o ciclo arrancar — feito na retoma, em background, o ciclo podia
+# entregar e apagar o result.json antes de a retoma o ver, e a retoma
+# refazia o comando (com outro resultado por cima).
 TRABALHO=""
 if [ -f "$DATA/command.json" ]; then
-  retomar &
-  TRABALHO=$!
+  _aid=$(jq -r '.id // empty' "$DATA/command.json" 2>/dev/null)
+  if [ -n "$_aid" ] && [ "$(jq -r '.id // empty' "$DATA/result.json" 2>/dev/null)" = "$_aid" ]; then
+    rm -f "$DATA/command.json"
+  else
+    retomar &
+    TRABALHO=$!
+  fi
 fi
 
 TICK=0
@@ -1023,6 +1476,24 @@ PAINEL_AT=0
 PAINEL_HASH=""
 PAINEL_COMPLETO=0
 PAINEL_ERRO=""
+# Para o registo: o estado das ligações, o porquê do próximo inventário e
+# painel, e as contagens do resumo de hora a hora.
+LIGADO=""
+BAT_FALHAS=0
+FALHA_DESDE=0
+LIGACAO_ERRO=""
+SUP_ERRO=""
+CORE_EM_BAIXO=""
+INV_MOTIVO="ao arrancar"
+PAINEL_MOTIVO=""
+N_BAT_OK=0
+N_BAT_FALHA=0
+N_PAINEL_MUDOU=0
+N_PAINEL_COMPLETO=0
+N_INV=0
+N_CMD=0
+N_COPIAS=0
+N_FALHAS=0
 while true; do
   if [ -z "$SECRET" ] && [ -n "$CODIGO_INST" ] && [ -n "$UUID" ] && [ -z "$REGISTO_PARADO" ]; then
     registar
@@ -1046,7 +1517,7 @@ while true; do
       if [ "$TICK" -ge "$INV_AT" ]; then
         enviar_inventario
         case $? in
-          0 | 3) INV_AT=$((TICK + 60)) ;;
+          0 | 3) INV_AT=$((TICK + 60)); INV_MOTIVO="de hora a hora" ;;
           1) INV_AT=$((TICK + 1)) ;;
           2) INV_AT=$((TICK + 5)) ;;
         esac
@@ -1119,6 +1590,10 @@ while true; do
         # Uma casa real passa dos 100 MB que o worker aceita, por isso a
         # entrega é direta ao cofre: pede-se um URL assinado ao relay, faz-se
         # o PUT ao R2, e confirma-se no fim para a entrega ficar registada.
+        # Uma cópia grande leva minutos a subir: diz-se quando começa.
+        NOME_COPIA=$(basename "$FILE")
+        BYTES_COPIA=$(stat -c %s "$FILE" 2>/dev/null)
+        log "A entregar ao cofre a cópia nova: $NOME_COPIA ($(tamanho "$BYTES_COPIA"))…"
         CODE=$(relay "/backup/$UUID/url" -X POST)
         URL=""
         KEY=""
@@ -1129,18 +1604,24 @@ while true; do
             ;;
         esac
         if [ -z "$URL" ]; then
-          log "O relay não deu URL de entrega: $(cat "$CORPO")"
+          log "O relay não deu URL de entrega ($(motivo "$CODE")) — tenta na próxima passagem."
+          N_FALHAS=$((N_FALHAS + 1))
         else
+          INICIO_COPIA=$(date +%s)
+          ETAPA="no envio ao cofre"
           CODE=$(pedir -T "$FILE" "$URL")
           if [ "$CODE" = "200" ]; then
+            ETAPA="na confirmação ao relay"
             CODE=$(relay "/backup/$UUID/done" -X POST -H "content-type: application/json" \
               -d "{\"key\":\"$KEY\"}")
           fi
           if [ "$CODE" = "200" ]; then
             echo "$MARK" > "$STATE"
-            log "Cópia entregue: $(basename "$FILE")"
+            N_COPIAS=$((N_COPIAS + 1))
+            log "Cópia entregue: $NOME_COPIA ($(tamanho "$BYTES_COPIA") em $(tempo $(($(date +%s) - INICIO_COPIA))))."
           else
-            log "A entrega falhou com $CODE: $(cat "$CORPO")"
+            log "A entrega falhou $ETAPA ($(motivo "$CODE")) — tenta na próxima passagem."
+            N_FALHAS=$((N_FALHAS + 1))
           fi
         fi
       fi
@@ -1148,5 +1629,6 @@ while true; do
   fi
 
   TICK=$((TICK + 1))
+  [ $((TICK % RESUMO_TICKS)) -ne 0 ] || resumo
   sleep "$TICK_SECONDS"
 done

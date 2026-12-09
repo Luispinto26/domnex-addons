@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.6.0 — por publicar
+
+- **O registo diz o que se passa.** O que saiu (o inventário, com as
+  versões e as contagens; o painel, com o resumo dos equipamentos e, quando
+  mudou, uma linha por mudança — "Luz Sala: ligado → sem ligação", "Sensor
+  Porta: pilha 100 → 15 %"; a cópia, com o tamanho e quanto demorou), o que
+  a consola pediu (comandos, e a entrega de cada resultado) e como está a
+  ligação — "Ligado à consola", "Sem ligação à consola (porquê)", "Ligação
+  reposta ao fim de …" —, só quando muda, nunca a cada batimento.
+- **O porquê de uma falha de rede, em português.** Sem resposta, a linha
+  diz a causa que o curl deu: sem DNS, ligação recusada, demora, TLS (com a
+  pista da hora do Pi). Um 403 diz que o relay não aceita o segredo da casa.
+- **O Supervisor e o Core em baixo** dizem-se uma vez, e outra quando
+  voltam, em vez de silêncio (ou de uma linha por tentativa).
+- **Um resumo de hora a hora**: batimentos aceites, painéis, inventários,
+  comandos, cópias e entregas falhadas. Também serve de sinal de vida.
+- **Opção `log_level`** (Registo): `normal` por omissão; `detalhado` junta
+  uma linha por pedido (método, destino, código, tempo, bytes). O segredo,
+  o token e o código nunca aparecem, nem a parte assinada do URL do cofre.
+- **O arranque diz o que esperar**: a consola, o uuid da casa, de onde veio
+  o segredo, o nível do registo e os ritmos. Cada linha leva a data.
+- **Correção:** a temperatura do processador do hub (`sistema.hub_temp`)
+  contava para "o painel mudou", ao contrário do que a 0.4.0 dizia; numa
+  casa com esse sensor o painel saía quase de minuto a minuto. Já não conta
+  (segue no envio completo, como as outras temperaturas).
+- **Correção:** ao arrancar com um comando a meio cujo resultado já estava
+  gravado, a retoma podia correr depois de o ciclo entregar e apagar o
+  resultado, e refazia o comando (com um segundo resultado por cima). O
+  arranque passa a ver isso antes de começar.
+
 ## 0.5.0 — por publicar
 
 - **Automações, scripts e cenários no painel.** De cada um sai o nome, se

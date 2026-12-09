@@ -1,3 +1,6 @@
+# A 0.6.0 dá ao registo o que sai, o que chega e como está a ligação (uma
+# linha por envio e por mudança, um resumo de hora a hora), e a opção
+# log_level para ver também cada pedido.
 # A 0.5.0 junta ao painel as automações, os scripts e os cenários (nome,
 # estado, última vez que correram), e manda o painel completo depois de
 # cada comando — é o "Pedir dados à casa" da página de atendimento.
@@ -24,7 +27,7 @@
 # A passagem de `local_omnex_backup` para `<hash deste repositório>_omnex_backup`
 # é exatamente essa troca, uma vez e à mão, nas casas que vinham de /addons.
 name: Domnex Agente
-version: "0.5.0"
+version: "0.6.0"
 slug: omnex_backup
 description: Cópias de segurança no cofre da Domnex e gestão remota pela consola
 url: https://github.com/Luispinto26/domnex-addons
@@ -53,9 +56,15 @@ map:
 # `str?`: as duas são opcionais. Uma casa nova usa só o código (o segredo
 # que o registo devolve fica em /data/secret); as casas de antes da 0.3.0
 # têm só o segredo, e mantêm-no ao atualizar.
+#
+# log_level (0.6.0): "normal" escreve uma linha por acontecimento;
+# "detalhado" junta uma por pedido. Uma casa que atualiza recebe o valor por
+# omissão; sem ele (ou com outro), vale "normal".
 options:
   secret: ""
   code: ""
+  log_level: normal
 schema:
   secret: "str?"
   code: "str?"
+  log_level: "list(normal|detalhado)?"

@@ -110,6 +110,7 @@ e não é preciso código.
 |---|---|
 | `code` | O código de instalação, gerado na consola (Frota → Nova casa). Usa-se uma vez: o agente regista a casa e guarda o segredo sozinho. Um código recusado (errado, caducado, já usado) aparece no registo e o agente não volta a tentar até o add-on reiniciar. |
 | `secret` | O segredo de cópias, colado à mão — o caminho das casas de antes da 0.3.0, ou para substituir o segredo guardado. Se estiver preenchido, é este que vale. Sem segredo nem código o add-on fica quieto e diz no registo porquê. |
+| `log_level` | O nível do registo (desde a 0.6.0). `normal` (por omissão): uma linha por envio, comando, mudança na ligação e problema, e um resumo de hora a hora. `detalhado`: também uma linha por cada pedido à consola, ao Supervisor e ao cofre, e cada avaliação do painel — para investigar uma casa; volta-se ao `normal` depois. Mudar a opção pede reiniciar o add-on. |
 
 O uuid da casa (o id da instância do Home Assistant) o add-on lê-o sozinho
 em `/homeassistant/.storage/core.uuid`.
@@ -150,10 +151,102 @@ cheio), vai logo direto à consola.
 
 ## O que aparece no registo
 
-Um batimento que corre bem não escreve nada. O resto, uma linha por
-acontecimento:
+Desde a 0.6.0 o registo diz o que o agente mandou, o que a consola pediu e
+como está a ligação — uma linha por acontecimento, com a data e a hora.
+Um batimento que corre bem não escreve nada (a não ser no registo
+`detalhado`); o resumo de hora a hora diz quantos passaram.
 
-- `Domnex Agente 0.5.0 a arrancar.` — o add-on arrancou, nesta versão.
+**Ao arrancar**, um bloco que diz o que esperar:
+
+- `Domnex Agente 0.6.0 a arrancar.` — o add-on arrancou, nesta versão.
+- `Consola: https://admin.domnex.pt · casa <uuid>.` — a que consola fala, e
+  que casa é (o uuid é o da ficha `/admin/casa/<uuid>` na consola).
+- `Segredo: o das opções do add-on.` / `Segredo: o que o registo guardou em
+  /data/secret.` — de onde veio o segredo (nunca o segredo em si).
+- `Registo normal: …` / `Registo detalhado: …` — o nível do registo.
+- `Ritmo: batimento a cada 60 s; painel avaliado a cada 1 batimento e
+  enviado quando muda (completo a cada 15); inventário a cada 60; cópias a
+  cada 10.`
+
+**A ligação** — diz-se quando muda, não a cada batimento:
+
+- `Ligado à consola: batimento aceite em 212 ms.` — o primeiro batimento
+  passou; a ligação está boa.
+- `Sem ligação à consola (<motivo>) — tenta a cada batimento.` — o
+  batimento falhou. O motivo diz porquê: o código da consola (`403`: o
+  relay não aceita o segredo desta casa — foi revogado ou substituído; `5xx`:
+  o problema é da consola), ou, sem resposta, a causa que o curl deu: `o
+  nome não se resolve (DNS)`, `a ligação foi recusada ou a rede não chega
+  lá`, `não respondeu a tempo`, `problema no TLS ou no certificado (a hora
+  do Pi está certa?)`, `a ligação fechou sem resposta`. Volta a escrever-se
+  só se o motivo mudar (`Continua sem ligação à consola, agora por outro
+  motivo (…)`).
+- `Ligação à consola reposta ao fim de 12 min 3 s (12 batimentos
+  falhados).` — voltou. Enquanto não há ligação o inventário e o painel
+  esperam; o resultado de um comando fica guardado.
+- `O Supervisor não deu a versão do HA (<motivo>) — …` e `O Supervisor
+  voltou a responder (HA <versão>).` — o Supervisor esteve em baixo (a
+  atualizar-se, por exemplo); o batimento continua, sem a versão.
+- `O Core do Home Assistant não responde (<motivo>) — o inventário e o
+  painel esperam por ele …` e `O Core do Home Assistant voltou a responder,
+  ao fim de <tempo>.` — o HA esteve a arrancar, a atualizar ou parado.
+
+**O que sai:**
+
+- `Inventário enviado (<porquê>): HA <versão>, SO <versão>, Supervisor
+  <versão> · <n> add-ons · <n> integrações · <n> atualizações pendentes ·
+  <n> USB · <tamanho>.` — o porquê é `ao arrancar`, `de hora a hora`,
+  `depois do comando #<n>` ou `pedido pela consola, comando #<n>` (o "Pedir
+  dados à casa").
+- `Painel enviado (o primeiro desde o arranque): <n> equipamentos (…) · <n>
+  automações, <n> scripts, <n> cenários · <tamanho>.` — entre parênteses,
+  os equipamentos que pedem atenção: sem ligação, com entidades
+  indisponíveis, com pilha fraca (abaixo de 20 %), com firmware novo, a
+  pedir reinício, em sobreaquecimento.
+- `Painel enviado (mudou): …` e, por baixo, uma linha por mudança (até 12):
+
+  ```
+  · Luz Sala (Sala): ligado → sem ligação desde 30/10 22:07
+  · Sensor Porta (Entrada): pilha 100 → 15 %
+  · Tomada Cozinha (Cozinha): firmware novo disponível: 2.2.0
+  · HA: 2026.9.3 → 2026.9.4
+  · Automação [Sala] Luz ao pôr do sol: ligada → desligada
+  · Atualização disponível: Mosquitto broker 7.1.1 → 7.1.2
+  ```
+
+  Só o que conta para "mudou" — CPU, memória, sinal, temperaturas, tempo a
+  funcionar e a última vez que as automações correram nunca aparecem aqui.
+- `Painel completo enviado (pedido pela consola, comando #<n>), sem
+  mudanças: …` — depois de um comando. O envio completo de 15 em 15
+  minutos, sem mudanças, só aparece no registo `detalhado` (no normal conta
+  no resumo).
+- `Resultado do comando #<n> entregue à consola.`
+- `A entregar ao cofre a cópia nova: <ficheiro> (<tamanho>)…` e depois
+  `Cópia entregue: <ficheiro> (<tamanho> em <tempo>).` — uma cópia grande
+  leva minutos a subir; a primeira linha diz que começou.
+
+**De hora a hora**, um resumo (é também o sinal de vida de uma casa onde
+não acontece nada):
+
+- `Na última hora: 60 de 60 batimentos aceites · painel enviado 6× (2 com
+  mudanças) · 1 inventário · 0 comandos · 0 cópias entregues.` — e, se as
+  houve, `· <n> entregas falhadas`.
+
+**No registo detalhado**, além disto, uma linha por pedido:
+
+```
+  POST consola /agent/<casa>/heartbeat → 200 (212 ms, ↑ 58 B, ↓ 30 B)
+  GET Supervisor /core/info → 200 (8 ms, ↑ 0 B, ↓ 412 B)
+  POST Supervisor /core/api/template → 200 (930 ms, ↑ 9 KB, ↓ 48 KB)
+  PUT cofre /domnex-backups/<casa>/2026-12-09.tar → 200 (2 min 13 s, …)
+```
+
+— o método, a quem (consola, Supervisor, cofre), o caminho (sem a parte
+assinada do URL do cofre), o código, o tempo e os bytes enviados e
+recebidos; e `Painel avaliado: sem mudanças, não vai (…)` a cada minuto.
+Nunca os cabeçalhos nem os corpos.
+
+**O resto**, os problemas e os comandos:
 - `Sem segredo nem código de instalação — …` — as duas opções estão
   vazias; o add-on não faz nada até ter uma.
 - `Sem segredo: a registar a casa na consola com o código de instalação.`
@@ -192,7 +285,6 @@ acontecimento:
   baixo; o resto do inventário vai na mesma.
 - `Inventário não entregue (…)` — a consola não o recebeu; tenta no
   batimento seguinte (ou no próximo inventário, se a consola o recusou).
-- `Cópia entregue: <ficheiro>` — uma cópia nova chegou ao cofre.
 - `Nenhuma cópia automática em /backup — nada para entregar ao cofre (…).`
   — não há nenhuma `automatic_backup_…` em `/backup`: as cópias automáticas
   não estão ligadas no Home Assistant, só vão para fora (o local "Este
@@ -206,9 +298,10 @@ acontecimento:
   que a que já está no cofre; não vai, para não ficar por cima da de hoje.
   Também aparece se o relógio da casa estava atrasado quando a cópia se fez.
   Uma vez por cópia; a próxima automática nova entrega-se normalmente.
-- `A entrega falhou com <código>` / `O relay não deu URL de entrega` — o
-  relay recusou (segredo errado dá 401) ou não respondeu; tenta na passagem
-  seguinte, de meia em meia hora.
+- `A entrega falhou no envio ao cofre (<motivo>)` / `… na confirmação
+  ao relay (…)` / `O relay não deu URL de entrega (<motivo>)` — o cofre ou
+  o relay recusaram (segredo errado dá 403) ou não responderam; tenta na
+  passagem seguinte, de 10 em 10 minutos.
 - `Reinício do Home Assistant pedido pela consola.` / `Atualização do Home
   Assistant pedida pela consola.` — um recado antigo levantado e a
   executar.

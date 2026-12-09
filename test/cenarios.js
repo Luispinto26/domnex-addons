@@ -26,7 +26,7 @@ const { criarRelay, UUID, SEGREDO } = require("./relay-falso");
 
 const RAIZ = path.resolve(__dirname, "..");
 const PASTA_ADDON = path.join(RAIZ, "domnex-agente");
-const IMAGEM = process.env.IMAGEM || "domnex-agente:0.5.0-teste";
+const IMAGEM = process.env.IMAGEM || "domnex-agente:0.6.0-teste";
 const BASE = process.env.BUILD_FROM || "ghcr.io/home-assistant/amd64-base:latest";
 const HOST = process.env.HOST_DOCKER || "host.docker.internal";
 const CODIGO = "INST-ABCD-EFGH";
@@ -104,7 +104,7 @@ const casas = [];
  * tmpfs sem lugar para ficheiros novos (um disco cheio): os ficheiros de
  * `dados` e as opções são copiados para lá ao arrancar, e o que lá está lê-se
  * dentro do contentor. */
-function novaCasa({ secret = SEGREDO, code = "", backups = {}, dados = {}, semInodes = false } = {}) {
+function novaCasa({ secret = SEGREDO, code = "", opcoes = {}, backups = {}, dados = {}, semInodes = false, env = [] } = {}) {
   const tmp = fs.realpathSync.native(os.tmpdir());
   const dir = fs.mkdtempSync(path.join(tmp, PREFIXO));
   const data = path.join(dir, "data");
@@ -113,7 +113,7 @@ function novaCasa({ secret = SEGREDO, code = "", backups = {}, dados = {}, semIn
   fs.mkdirSync(path.join(conf, ".storage"), { recursive: true });
   fs.mkdirSync(data);
   fs.mkdirSync(backup);
-  fs.writeFileSync(path.join(data, "options.json"), JSON.stringify({ secret, code }));
+  fs.writeFileSync(path.join(data, "options.json"), JSON.stringify({ secret, code, ...opcoes }));
   fs.writeFileSync(
     path.join(conf, ".storage", "core.uuid"),
     JSON.stringify({ version: 1, minor_version: 1, key: "core.uuid", data: { uuid: UUID } }),
@@ -131,6 +131,7 @@ function novaCasa({ secret = SEGREDO, code = "", backups = {}, dados = {}, semIn
     "-e", "DOMNEX_TICK=1",
     "-e", "DOMNEX_CARTEIRO=30",
     "-e", `SUPERVISOR_TOKEN=${TOKEN}`,
+    ...env.flatMap((e) => ["-e", e]),
     ...(semInodes
       ? ["--tmpfs", `/data:rw,size=1m,nr_inodes=${inodes}`, "-v", `${data}:/semente:ro`]
       : ["-v", `${data}:/data`]),
@@ -293,9 +294,15 @@ const cenarios = [
       const casa = novaCasa({ dados: { secret: `${velho}\n` } });
       v.segredosProibidos = [velho];
       await esperar(() => pedidosSup("POST", "/core/update").length && batimentos().length >= 6, 20000);
+      // Desde a 0.6.0 o arranque, a ligação, o inventário e o painel têm
+      // cada um a sua linha; os batimentos seguintes, sem nada a mudar, não
+      // juntam nenhuma.
+      const assente = casa.linhas().length;
+      const b6 = batimentos().length;
+      await esperar(() => batimentos().length >= b6 + 5, 10000);
       v.ok(relay.pedidos.every((p) => p.segredo !== velho), "com segredo nas opções e em /data/secret, ganha o das opções");
       const b = batimentos()[0];
-      v.ok(b && isDeepStrictEqual(json(b.corpo), { version: "2026.9.3", latest: "2026.9.4", agent: "0.5.0" }),
+      v.ok(b && isDeepStrictEqual(json(b.corpo), { version: "2026.9.3", latest: "2026.9.4", agent: "0.6.0" }),
         "corpo do batimento = {version, latest, agent}");
       v.ok(b && chaves(json(b.corpo)) === "agent,latest,version", "sem campos a mais no batimento");
       v.ok(b && b.segredo === SEGREDO && b.tipo === "application/json", "x-backup-secret e content-type certos");
@@ -304,10 +311,9 @@ const cenarios = [
       v.ok(pedidosSup("POST", "/core/update").length === 1, "o recado update chegou ao Supervisor (POST /core/update)");
       const linhas = casa.linhas();
       v.ok(linhas.some((l) => l.endsWith("Reinício do Home Assistant pedido pela consola.")), "linha do recado restart");
-      // As 3 linhas (arranque e os dois recados) e a do carteiro, que aqui
-      // não encontra nenhuma cópia em /backup (desde a 0.3.1 di-lo uma vez).
-      v.ok(linhas.length === 4 && linhas.filter((l) => l.includes("Nenhuma cópia automática em /backup")).length === 1,
-        `batimentos bem-sucedidos não escrevem nada: só 4 linhas em ${batimentos().length} batimentos, uma delas a do carteiro (${linhas.length})`);
+      v.ok(linhas.length === assente, `batimentos que passam não escrevem nada: ${assente} linhas ao 6.º batimento, ${linhas.length} ao ${batimentos().length}.º`);
+      v.ok(linhas.filter((l) => l.includes("Nenhuma cópia automática em /backup")).length === 1, "a linha do carteiro, uma vez");
+      v.ok(linhas.filter((l) => l.includes("Ligado à consola")).length === 1, "uma linha de ligação, a do primeiro batimento");
       v.ev(`batimento: ${b && b.corpo} (x-backup-secret ${b && b.segredo === SEGREDO ? "certo" : "ERRADO"})`);
       v.ev(`resposta do relay ao 1.º batimento: ${JSON.stringify(b && b.resposta)}`);
       v.ev(`Supervisor: POST /core/restart ${rs.length}×, POST /core/update ${pedidosSup("POST", "/core/update").length}×`);
@@ -328,7 +334,7 @@ const cenarios = [
       if (!j) return;
       v.ok(inv.segredo === SEGREDO && inv.tipo === "application/json", "com o segredo e como application/json");
       v.ok(chaves(j) === "addons,agent,collected_at,integrations,system,updates,usb", `chaves de topo: ${chaves(j)}`);
-      v.ok(j.agent === "0.5.0" && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(j.collected_at), "agent e collected_at");
+      v.ok(j.agent === "0.6.0" && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(j.collected_at), "agent e collected_at");
       const s = j.system || {};
       v.ok(chaves(s) === "arch,core,host,ipv4,machine,os,supervisor", `chaves de system: ${chaves(s)}`);
       v.ok(isDeepStrictEqual(s.core, { version: "2026.9.3", version_latest: "2026.9.4" }), "system.core");
@@ -621,7 +627,7 @@ const cenarios = [
       v.ok(url && url.segredo === SEGREDO, "pediu o URL com o segredo");
       v.ok(put && put.bytes === 4096 && put.caminho.startsWith("/r2/"), "PUT da cópia automática (4096 bytes), não do parcial");
       v.ok(done && isDeepStrictEqual(json(done.corpo), { key: `${UUID}/2026-09-28.tar` }) && done.segredo === SEGREDO, "confirmou com {key}");
-      v.ok(casa.linhas().some((l) => l.endsWith(`Cópia entregue: ${nome}`)), "linha \"Cópia entregue\" no log");
+      v.ok(casa.linhas().some((l) => l.includes(`Cópia entregue: ${nome} (`)), "linha \"Cópia entregue\" no log");
       v.ok((casa.ler("last_uploaded") || "").startsWith(`/backup/${nome} `), "a marca ficou em $DATA/last_uploaded");
       v.ev(`relay: POST /backup/<uuid>/url → PUT ${put && put.caminho} (${put && put.bytes} bytes) → POST /done ${done && done.corpo}`);
       v.ev(`$DATA/last_uploaded: ${(casa.ler("last_uploaded") || "").trim()}`);
@@ -974,12 +980,12 @@ const cenarios = [
       // fingir e o $NOVOS num sítio que não abre. Um redirecionamento que
       // falha num `:` (comando especial do sh) matava a shell inteira.
       const t = [
-        "eval \"$(sed -n '/^batimento() {/,/^}/p' /run.sh)\"",
+        "eval \"$(sed -n '/^log() {/,/^# ── Arranque/p' /run.sh)\"",
         "log() { echo \"log: $*\"; }",
         "sup_dados() { return 1; }",
         "relay() { echo '{\"command\":null,\"commands\":[]}' > \"$CORPO\"; echo 200; }",
         "receber() { echo \"receber $1\"; }",
-        "CORPO=$(mktemp); NOVOS=/nao/existe/novos; AGENT_VERSION=0.3.0",
+        "CORPO=$(mktemp); NOVOS=/nao/existe/novos; AGENT_VERSION=0.3.0; BAT_FALHAS=0; N_BAT_OK=0",
         "batimento",
         "echo \"sobreviveu (rc=$?)\"",
       ].join("\n");
@@ -1060,7 +1066,7 @@ const cenarios = [
       v.ok(noBatimento === 30, `na passagem seguinte, a do batimento 30 (${noBatimento})`);
       await esperar(() => (casa.ler("last_uploaded") || "").trim() === marca(COPIAS.auto30), 5000);
       v.ok((casa.ler("last_uploaded") || "").trim() === marca(COPIAS.auto30), "a marca passou para a nova");
-      v.ok(casa.linhas().some((l) => l.endsWith(`Cópia entregue: ${COPIAS.auto30.nome}`)), "linha \"Cópia entregue\" no registo");
+      v.ok(casa.linhas().some((l) => l.includes(`Cópia entregue: ${COPIAS.auto30.nome} (`)), "linha \"Cópia entregue\" no registo");
       v.ok(casa.linhas().filter((l) => l.includes("não é mais nova")).length === 1, "a linha da de ontem apareceu uma vez só");
       v.ev(`passagem 30: PUT ${puts.map((p) => qual(p.bytes)).join(", ") || "—"}; $DATA/last_uploaded: ${(casa.ler("last_uploaded") || "").trim()}`);
       v.linhas(casa, /[Cc]ópia/);
@@ -1185,7 +1191,7 @@ const cenarios = [
       if (!j) return;
       v.ok(p.segredo === SEGREDO && p.tipo === "application/json", "com o segredo e como application/json");
       v.ok(chaves(j) === "agent,collected_at,painel", `chaves de topo: ${chaves(j)}`);
-      v.ok(j.agent === "0.5.0" && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(j.collected_at), "agent e collected_at");
+      v.ok(j.agent === "0.6.0" && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(j.collected_at), "agent e collected_at");
       v.ok(isDeepStrictEqual(j.painel, painelExemplo()), "o painel é o objeto que o Core devolveu, sem tirar nem pôr");
       const molde = moldesPainel()[0];
       v.ok(molde && json(molde.corpo).template.includes("tojson") && json(molde.corpo).template.includes("'mobile_app'"),
@@ -1378,7 +1384,142 @@ const cenarios = [
       await esperar(() => batimentos().length >= b2 + 6, 12000);
       v.ok(paineis().length === 2, `depois, sem mudanças, não manda mais (${paineis().length} painéis)`);
       v.ev(`resultado no batimento ${r ? noBatimento(r) : "—"}; painéis nos batimentos ${paineis().map(noBatimento).join(", ")}`);
+      // 0.6.0: o registo conta a história toda.
+      await esperar(() => casa.linhas().some((l) => l.includes("Painel completo enviado (pedido pela consola, comando #77)")), 3000);
+      const ls = casa.linhas();
+      v.ok(ls.some((l) => l.endsWith("Resultado do comando #77 entregue à consola.")), "linha do resultado entregue");
+      v.ok(ls.some((l) => l.includes("Inventário enviado (pedido pela consola, comando #77): HA 2026.9.3")), "o inventário diz que foi a consola que o pediu");
+      v.ok(ls.some((l) => l.includes("Painel completo enviado (pedido pela consola, comando #77), sem mudanças: 3 equipamentos")), "e o painel também");
       v.linhas(casa, /#77|[Pp]ainel/);
+    },
+  },
+
+  // -------------------------------------------------------------------------
+  // 0.6.0 — o registo: o que sai, o que chega, como está a ligação
+  // -------------------------------------------------------------------------
+  {
+    n: 46,
+    nome: "(0.6.0) A ligação à consola cai e volta → uma linha a dizer porquê (do curl), nada a cada batimento falhado, uma linha quando volta",
+    async correr(v) {
+      const casa = novaCasa();
+      await esperar(() => paineis()[0], 15000);
+      relay.estado.emBaixo = true;
+      const t0 = relay.pedidos.length;
+      await esperar(() => relay.pedidos.slice(t0).filter((p) => p.caiu && p.caminho.endsWith("/heartbeat")).length >= 4, 15000);
+      relay.estado.emBaixo = false;
+      await esperar(() => casa.linhas().some((l) => l.includes("Ligação à consola reposta")), 10000);
+      const ls = casa.linhas();
+      const sem = ls.filter((l) => l.includes("Sem ligação à consola"));
+      v.ok(sem.length === 1, `uma só linha "Sem ligação" em ${relay.pedidos.slice(t0).filter((p) => p.caiu).length} pedidos falhados (${sem.length})`);
+      v.ok(sem[0] && sem[0].includes("sem resposta: a ligação fechou sem resposta — curl 52"), "com o porquê, pelo código de saída do curl");
+      const rep = ls.filter((l) => l.includes("Ligação à consola reposta ao fim de"));
+      v.ok(rep.length === 1 && /\(\d+ batimentos falhados\)\.$/.test(rep[0]), "uma linha quando volta, com quantos falharam");
+      v.ok(!ls.some((l) => l.includes("Continua sem ligação")), "o motivo não mudou: nada mais");
+      v.linhas(casa, /ligação|Ligado/);
+    },
+  },
+  {
+    n: 47,
+    nome: "(0.6.0) Sem DNS para a consola, e um 403 → a linha diz o porquê em português (e no 403 o que fazer)",
+    async correr(v) {
+      const dns = novaCasa({ env: ["DOMNEX_RELAY=http://consola-que-nao-existe.invalid"] });
+      relay.estado.segredo = "outro".padEnd(64, "0");
+      const recusada = novaCasa();
+      await esperar(() => dns.linhas().some((l) => l.includes("Sem ligação")) && recusada.linhas().some((l) => l.includes("Sem ligação")), 15000);
+      const l1 = dns.linhas().filter((l) => l.includes("Sem ligação à consola"));
+      v.ok(l1.length === 1 && l1[0].includes("o nome não se resolve (DNS) — curl 6"), `DNS: ${l1[0] || "—"}`);
+      const l2 = recusada.linhas().filter((l) => l.includes("Sem ligação à consola"));
+      v.ok(l2.length === 1 && l2[0].includes("403") && l2[0].includes("não aceita o segredo desta casa"), `403: ${l2[0] || "—"}`);
+      v.ok(!recusada.linhas().some((l) => l.includes("Inventário enviado") || l.includes("Painel enviado")), "sem batimento aceite, nem inventário nem painel");
+    },
+  },
+  {
+    n: 48,
+    nome: "(0.6.0) O painel muda → uma linha com o porquê e uma por mudança; a temperatura do hub não conta (nem manda painel)",
+    async correr(v) {
+      const casa = novaCasa();
+      const p1 = await esperar(() => paineis()[0], 15000);
+      v.ok(p1, "o primeiro painel chegou");
+      if (!p1) return;
+      // A temperatura do hub, sozinha, não manda painel (na 0.5.0 mandava).
+      sup.estado.painel.sistema.hub_temp = 61.3;
+      const b1 = noBatimento(p1);
+      await esperar(() => batimentos().length >= b1 + 5, 10000);
+      v.ok(paineis().length === 1, `a temperatura do hub não conta (${paineis().length} painéis)`);
+      sup.estado.painel.disp[0].e = "off";
+      sup.estado.painel.disp[0].un = 4;
+      sup.estado.painel.disp[0].desde = "30/10 22:07";
+      sup.estado.painel.disp[2].bat = 15;
+      sup.estado.painel.auto[0].e = "off";
+      sup.estado.painel.atualizacoes = [];
+      await esperar(() => paineis()[1] && casa.linhas().some((l) => l.includes("Atualização já não pendente")), 10000);
+      const ls = casa.linhas();
+      v.ok(ls.some((l) => l.includes("Painel enviado (mudou): 3 equipamentos (1 sem ligação, 1 com pilha fraca)")), "a linha do envio, com o resumo");
+      for (const m of [
+        "   · Luz Sala (Sala): ligado → sem ligação desde 30/10 22:07",
+        "   · Sensor Porta (Entrada): pilha 100 → 15 %",
+        "   · Automação [Sala] Luz ao pôr do sol: ligada → desligada",
+        "   · Atualização já não pendente (instalada ou ignorada): Home Assistant Core Update",
+      ]) v.ok(ls.some((l) => l.endsWith(m)), `linha "${m.trim()}"`);
+      v.ok(!ls.some((l) => l.includes("hub") || l.includes("61.3")), "nada sobre a temperatura do hub");
+      v.linhas(casa, /[Pp]ainel|   · /);
+    },
+  },
+  {
+    n: 49,
+    nome: "(0.6.0) Registo detalhado → uma linha por pedido (método, destino, código, tempo, bytes), sem segredo, token nem query do cofre; o normal não as tem",
+    async correr(v) {
+      const casa = novaCasa({ opcoes: { log_level: "detalhado" }, backups: emBackup(COPIAS.auto28) });
+      await esperar(() => casa.linhas().some((l) => l.includes("Cópia entregue")) && batimentos().length >= 4, 15000);
+      const ls = casa.linhas();
+      v.ok(ls.some((l) => l.includes("Registo detalhado")), "o arranque diz o nível");
+      v.ok(ls.some((l) => /  POST consola \/agent\/<casa>\/heartbeat → 200 \(\d+ ms, ↑ \d+ B, ↓ \d+ B\)$/.test(l)), "o batimento: POST, consola, caminho com o uuid encurtado, código, tempo e bytes");
+      v.ok(ls.some((l) => l.includes("  GET Supervisor /core/info → 200")), "os pedidos ao Supervisor");
+      v.ok(ls.some((l) => l.includes("  POST Supervisor /core/api/template → 200")), "o molde no Core");
+      v.ok(ls.some((l) => /  PUT consola \/r2\/<casa>%2F2026-09-28\.tar → 200 \(/.test(l)), "o PUT da cópia, sem a query assinada");
+      v.ok(!ls.some((l) => l.includes("assinatura") || l.includes(TOKEN)), "nem a assinatura do URL nem o token do Supervisor");
+      v.ok(ls.some((l) => l.includes("Painel avaliado: sem mudanças, não vai")), "as avaliações do painel sem mudanças");
+      v.ok(ls.some((l) => l.includes("A entregar ao cofre a cópia nova: ") && l.includes("(3 KB)")), "a cópia, antes de subir, com o tamanho");
+      // O normal, na mesma casa: nenhuma linha de pedido.
+      const normal = novaCasa();
+      await esperar(() => paineis().length >= 2 && batimentos().length >= 10, 15000);
+      v.ok(!normal.linhas().some((l) => /\]   (GET|POST|PUT) /.test(l)), "no registo normal não há linhas de pedido");
+      v.ev(`${ls.length} linhas no detalhado; ex.: ${ls.filter((l) => l.includes("  POST consola")).slice(0, 2).join(" | ")}`);
+    },
+  },
+  {
+    n: 50,
+    nome: "(0.6.0) O resumo de hora a hora (aqui de 5 em 5 batimentos) conta batimentos, painéis, inventários, comandos e cópias",
+    async correr(v) {
+      const casa = novaCasa({ env: ["DOMNEX_RESUMO=5"] });
+      await esperar(() => casa.linhas().filter((l) => l.includes("Nos últimos 5 batimentos")).length >= 2, 20000);
+      const r = casa.linhas().filter((l) => l.includes("Nos últimos 5 batimentos"));
+      v.ok(r[0] && r[0].includes("5 de 5 batimentos aceites · painel enviado 1× (0 com mudanças) · 1 inventário · 0 comandos · 0 cópias entregues."), `o primeiro: ${r[0] || "—"}`);
+      v.ok(r[1] && r[1].includes("5 de 5 batimentos aceites · painel enviado 0× (0 com mudanças) · 0 inventários"), `o segundo recomeça a contar: ${r[1] || "—"}`);
+    },
+  },
+  {
+    n: 51,
+    nome: "(0.6.0) O Core e o Supervisor deixam de responder e voltam → uma linha para cada coisa, nada a cada tentativa",
+    async correr(v) {
+      const casa = novaCasa();
+      await esperar(() => paineis()[0], 15000);
+      sup.estado.coreEmBaixo = true;
+      await esperar(() => moldesPainel().length >= 3, 20000);
+      sup.estado.coreEmBaixo = false;
+      await esperar(() => casa.linhas().some((l) => l.includes("Core do Home Assistant voltou")), 15000);
+      sup.estado.token = "outro-token";
+      const b = batimentos().length;
+      await esperar(() => batimentos().length >= b + 3, 10000);
+      sup.estado.token = TOKEN;
+      await esperar(() => casa.linhas().some((l) => l.includes("O Supervisor voltou a responder")), 10000);
+      const ls = casa.linhas();
+      v.ok(ls.filter((l) => l.includes("O Core do Home Assistant não responde (502")).length === 1, "uma linha quando o Core cai");
+      v.ok(ls.filter((l) => l.includes("O Core do Home Assistant voltou a responder, ao fim de")).length === 1, "uma quando volta");
+      v.ok(ls.filter((l) => l.includes("O Supervisor não deu a versão do HA (401")).length === 1, "uma linha quando o Supervisor recusa");
+      v.ok(ls.filter((l) => l.includes("O Supervisor voltou a responder (HA 2026.9.3)")).length === 1, "uma quando volta");
+      v.ok(!ls.some((l) => l.includes(TOKEN) || l.includes("outro-token")), "o token nunca aparece");
+      v.linhas(casa, /Core|Supervisor/);
     },
   },
 ];

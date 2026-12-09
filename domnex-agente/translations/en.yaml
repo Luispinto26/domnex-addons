@@ -5,3 +5,6 @@ configuration:
   code:
     name: Installation code
     description: "Generated in the Domnex console (Frota → Nova casa). Used once: the agent registers the house and stores the secret by itself."
+  log_level:
+    name: Log level
+    description: "normal: one line per upload, command, connection change and problem, plus an hourly summary. detalhado (detailed): also every request to the console, the Supervisor and the backup vault (method, status, time, bytes). The secret and the code are never logged."
