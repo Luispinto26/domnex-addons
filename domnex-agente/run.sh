@@ -68,7 +68,12 @@ PAINEL_TICKS="${DOMNEX_PAINEL:-1}"
 PAINEL_REFRESH="${DOMNEX_PAINEL_REFRESH:-15}"
 # O resumo no registo, de RESUMO_TICKS em RESUMO_TICKS batimentos (1 h).
 RESUMO_TICKS="${DOMNEX_RESUMO:-60}"
-AGENT_VERSION="0.6.0"
+# Os avisos da casa (0.7.0): de AVISOS_SECONDS em AVISOS_SECONDS segundos, à
+# parte do batimento; o mesmo aviso não se repete antes de AVISOS_REPETIR
+# segundos (10 min).
+AVISOS_SECONDS="${DOMNEX_AVISOS:-10}"
+AVISOS_REPETIR="${DOMNEX_AVISOS_REPETIR:-600}"
+AGENT_VERSION="0.7.0"
 STATE="$DATA/last_uploaded"
 
 # O registo escreve no descritor 4, que o arranque abre como cópia do stdout
@@ -1411,6 +1416,137 @@ batimento() {
   return 0
 }
 
+# ── Os avisos da casa (0.7.0) ─────────────────────────────────────────────
+# O que tem de chegar ao telemóvel mesmo com a app fechada. Sempre: fumo,
+# gás, monóxido de carbono, fuga de água (binary_sensor ligado com essa
+# device_class) e um alarme disparado (alarm_control_panel "triggered").
+# Só com a casa vazia (há pessoas no HA e nenhuma está "home"): uma porta ou
+# janela aberta e uma fechadura destrancada — é o "saíram todos e a janela
+# da sala ficou aberta". Estas só contam numa divisão: as portas e janelas
+# do carro (a integração do carro também as dá, sem divisão) não são da
+# casa, e com toda a gente fora o carro vai com eles. O que está escondido
+# no HA não conta, como no sininho da app. Baterias, aparelhos sem ligação e cópias não: são
+# do sininho da app, não de acordar ninguém.
+#
+# O molde devolve os avisos ativos agora; o agente compara com os da passagem
+# anterior e só manda os que apareceram. O texto não sai daqui: vai o tipo,
+# o nome e a divisão, e a frase faz-se no relay (src/avisos.ts no
+# domnex-relay), para se poder corrigir sem atualizar todas as casas.
+molde_avisos() {
+  cat <<'EOF'
+{%- set ns = namespace(a=[]) -%}
+{%- set perigos = ['smoke', 'gas', 'carbon_monoxide', 'moisture'] -%}
+{%- set aberturas = ['door', 'window', 'garage_door', 'opening'] -%}
+{%- set pessoas = states.person | list -%}
+{%- set vazia = (pessoas | count > 0) and (pessoas | selectattr('state', 'eq', 'home') | list | count == 0) -%}
+{%- for s in states.binary_sensor | selectattr('state', 'eq', 'on') if not is_hidden_entity(s.entity_id) -%}
+{%- set dc = s.attributes.device_class | default('', true) -%}
+{%- set divisao = area_name(s.entity_id) or '' -%}
+{%- if dc in perigos or (vazia and dc in aberturas and divisao) -%}
+{%- set ns.a = ns.a + [{'k': s.entity_id, 'c': dc if dc in perigos else 'open', 'n': s.name, 'a': divisao}] -%}
+{%- endif -%}
+{%- endfor -%}
+{%- for s in states.alarm_control_panel | selectattr('state', 'eq', 'triggered') if not is_hidden_entity(s.entity_id) -%}
+{%- set ns.a = ns.a + [{'k': s.entity_id, 'c': 'alarm', 'n': s.name, 'a': area_name(s.entity_id) or ''}] -%}
+{%- endfor -%}
+{%- if vazia -%}
+{%- for s in states.lock | selectattr('state', 'in', ['unlocked', 'open']) if not is_hidden_entity(s.entity_id) and area_name(s.entity_id) -%}
+{%- set ns.a = ns.a + [{'k': s.entity_id, 'c': 'unlocked', 'n': s.name, 'a': area_name(s.entity_id)}] -%}
+{%- endfor -%}
+{%- endif -%}
+{{ {'v': 1, 'avisos': ns.a} | to_json }}
+EOF
+}
+
+# Uma passagem. O estado fica em $DATA/avisos.json — { ativos: [chaves],
+# enviados: { chave: epoch } } —, para um reinício do agente (uma
+# atualização) não repetir o que já se mandou. Um aviso novo é um que não
+# estava ativo na passagem anterior e que não se mandou há menos de
+# AVISOS_REPETIR segundos (uma porta que abre e fecha não manda 30 pushes).
+# Se a entrega falha (sem rede, relay em baixo), esses avisos não entram nos
+# ativos e voltam a tentar-se na passagem seguinte.
+vigiar_avisos() {
+  _va=$(mktemp -d)
+  molde_avisos | jq -Rsc '{template: .}' > "$_va/molde"
+  _vh=$(sup /core/api/template -m 8 -X POST -H "content-type: application/json" --data-binary "@$_va/molde")
+  case $_vh in
+    2??) ;;
+    *)
+      # O Core em baixo (a reiniciar) é do batimento dizer; aqui só se espera.
+      rm -rf "$_va"
+      return 1
+      ;;
+  esac
+  if ! jq -ce 'objects | select(.v == 1) | .avisos | arrays' "$CORPO" > "$_va/agora" 2>/dev/null; then
+    rm -rf "$_va"
+    return 1
+  fi
+  _vt=$(date +%s)
+  jq -ce 'objects' "$DATA/avisos.json" > "$_va/antes" 2>/dev/null || echo '{}' > "$_va/antes"
+  jq -c --argjson t "$_vt" --argjson r "$AVISOS_REPETIR" --slurpfile antes "$_va/antes" '
+    ($antes[0].ativos // []) as $at | ($antes[0].enviados // {}) as $env
+    | map(select((.k as $k | $at | index($k)) == null)
+          | select(($t - ($env[.k] // 0)) >= $r))
+  ' "$_va/agora" > "$_va/novos"
+
+  _vfalhou=""
+  if [ "$(jq 'length' "$_va/novos")" -gt 0 ]; then
+    jq -c --arg agent "$AGENT_VERSION" '{agent: $agent, avisos: .}' "$_va/novos" > "$_va/corpo"
+    _vr=$(relay "/agent/$UUID/avisos" -m 20 -X POST -H "content-type: application/json" --data-binary "@$_va/corpo")
+    _vlista=$(jq -r 'map(.n + " (" + .c + ")") | join(", ")' "$_va/novos" | tr -d '\r\n' | head -c 300)
+    case $_vr in
+      2??)
+        _vs=$(jq -r '.push.sent // 0' "$CORPO" 2>/dev/null)
+        log "Aviso da casa enviado a $(plural "${_vs:-0}" telemóvel telemóveis): $_vlista."
+        AVISOS_PLANO=""
+        ;;
+      402)
+        [ -n "$AVISOS_PLANO" ] || log "Aviso da casa por enviar: esta casa não tem o Plus ativo ($_vlista)."
+        AVISOS_PLANO=1
+        ;;
+      400)
+        # Um relay anterior à rota dos avisos. Não se insiste no mesmo aviso.
+        log "A consola não aceitou o aviso ($(motivo "$_vr")): $_vlista."
+        ;;
+      *)
+        log "O aviso da casa não chegou à consola ($(motivo "$_vr")) — tenta daqui a ${AVISOS_SECONDS} s: $_vlista."
+        _vfalhou=1
+        ;;
+    esac
+  fi
+
+  # Os ativos são os de agora, menos os que falharam (para voltarem a ser
+  # novos); os enviados ganham os novos que passaram e perdem os que já não
+  # contam para a repetição.
+  if [ -n "$_vfalhou" ]; then
+    echo '[]' > "$_va/feitos"
+  else
+    cp "$_va/novos" "$_va/feitos"
+  fi
+  jq -c --argjson t "$_vt" --argjson r "$AVISOS_REPETIR" \
+    --slurpfile antes "$_va/antes" --slurpfile novos "$_va/novos" --slurpfile feitos "$_va/feitos" '
+    ($novos[0] | map(.k)) as $nk | ($feitos[0] | map(.k)) as $fk
+    | { ativos: (map(.k) | map(select(. as $k | ($nk | index($k)) == null or ($fk | index($k)) != null))),
+        enviados: ((($antes[0].enviados // {}) | with_entries(select(($t - .value) < $r)))
+                   + ($fk | map({key: ., value: $t}) | from_entries)) }
+  ' "$_va/agora" > "$_va/estado" 2>/dev/null && { mv -f "$_va/estado" "$DATA/avisos.json"; } 2>/dev/null
+  rm -rf "$_va"
+  return 0
+}
+
+# O ciclo dos avisos, num processo à parte: o batimento dorme 60 s e pode
+# ficar preso minutos numa cópia a subir, e um alarme de fumo não espera.
+# Tem o seu próprio $CORPO (ver pedir). Arranca do ciclo principal quando
+# há segredo, e volta a arrancar se morrer.
+vigia() {
+  CORPO=$(mktemp)
+  AVISOS_PLANO=""
+  while :; do
+    vigiar_avisos
+    sleep "$AVISOS_SECONDS"
+  done
+}
+
 # ── Arranque ──────────────────────────────────────────────────────────────
 exec 4>&1
 log "Domnex Agente $AGENT_VERSION a arrancar."
@@ -1446,7 +1582,7 @@ if [ "$DETALHE" = detalhado ]; then
 else
   log "Registo normal: uma linha por envio, comando, mudança na ligação e problema, e um resumo de hora a hora. Para ver cada pedido, muda a opção Registo para detalhado."
 fi
-log "Ritmo: batimento a cada ${TICK_SECONDS} s; painel avaliado a cada $(plural "$PAINEL_TICKS" batimento batimentos) e enviado quando muda (completo a cada $PAINEL_REFRESH); inventário a cada 60; cópias a cada $CARTEIRO_TICKS."
+log "Ritmo: avisos da casa a cada ${AVISOS_SECONDS} s; batimento a cada ${TICK_SECONDS} s; painel avaliado a cada $(plural "$PAINEL_TICKS" batimento batimentos) e enviado quando muda (completo a cada $PAINEL_REFRESH); inventário a cada 60; cópias a cada $CARTEIRO_TICKS."
 
 # Havia um comando em curso quando o agente parou. Se o resultado dele já
 # está gravado, acabou: só falta entregá-lo, e o command.json apaga-se já,
@@ -1494,7 +1630,14 @@ N_INV=0
 N_CMD=0
 N_COPIAS=0
 N_FALHAS=0
+VIGIA=""
 while true; do
+  # Os avisos da casa: o processo à parte arranca quando há segredo e uuid
+  # (numa casa nova, logo a seguir ao registo) e volta se tiver morrido.
+  if [ -n "$SECRET" ] && [ -n "$UUID" ] && { [ -z "$VIGIA" ] || ! kill -0 "$VIGIA" 2>/dev/null; }; then
+    vigia &
+    VIGIA=$!
+  fi
   if [ -z "$SECRET" ] && [ -n "$CODIGO_INST" ] && [ -n "$UUID" ] && [ -z "$REGISTO_PARADO" ]; then
     registar
   fi

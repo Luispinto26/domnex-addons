@@ -26,7 +26,7 @@ const { criarRelay, UUID, SEGREDO } = require("./relay-falso");
 
 const RAIZ = path.resolve(__dirname, "..");
 const PASTA_ADDON = path.join(RAIZ, "domnex-agente");
-const IMAGEM = process.env.IMAGEM || "domnex-agente:0.6.0-teste";
+const IMAGEM = process.env.IMAGEM || "domnex-agente:0.7.0-teste";
 const BASE = process.env.BUILD_FROM || "ghcr.io/home-assistant/amd64-base:latest";
 const HOST = process.env.HOST_DOCKER || "host.docker.internal";
 const CODIGO = "INST-ABCD-EFGH";
@@ -73,7 +73,11 @@ const pedidosSup = (metodo, caminho) => sup.pedidos.filter((p) => p.metodo === m
 // Os moldes que o agente manda ao Core: o do inventário e, desde a 0.4.0, o
 // do painel (reconhece-se pelo comentário do topo).
 const ehMoldePainel = (p) => ((json(p.corpo) || {}).template || "").includes("Painel DOMNEX");
-const moldesInventario = () => pedidosSup("POST", "/core/api/template").filter((p) => !ehMoldePainel(p));
+// E desde a 0.7.0 o dos avisos da casa, de 10 em 10 s, à parte do batimento.
+const ehMoldeAvisos = (p) => ((json(p.corpo) || {}).template || "").includes("'avisos': ns.a");
+const moldesInventario = () => pedidosSup("POST", "/core/api/template").filter((p) => !ehMoldePainel(p) && !ehMoldeAvisos(p));
+const moldesAvisos = () => pedidosSup("POST", "/core/api/template").filter(ehMoldeAvisos);
+const avisosEnviados = () => relay.pedidos.filter((p) => p.caminho === `/agent/${UUID}/avisos` && naoCaiu(p));
 const moldesPainel = () => pedidosSup("POST", "/core/api/template").filter(ehMoldePainel);
 const paineis = () => relay.pedidos.filter((p) => p.caminho === `/agent/${UUID}/painel` && naoCaiu(p));
 // O número do batimento (0, 1, …) em que saiu um pedido ao relay.
@@ -302,7 +306,7 @@ const cenarios = [
       await esperar(() => batimentos().length >= b6 + 5, 10000);
       v.ok(relay.pedidos.every((p) => p.segredo !== velho), "com segredo nas opções e em /data/secret, ganha o das opções");
       const b = batimentos()[0];
-      v.ok(b && isDeepStrictEqual(json(b.corpo), { version: "2026.9.3", latest: "2026.9.4", agent: "0.6.0" }),
+      v.ok(b && isDeepStrictEqual(json(b.corpo), { version: "2026.9.3", latest: "2026.9.4", agent: "0.7.0" }),
         "corpo do batimento = {version, latest, agent}");
       v.ok(b && chaves(json(b.corpo)) === "agent,latest,version", "sem campos a mais no batimento");
       v.ok(b && b.segredo === SEGREDO && b.tipo === "application/json", "x-backup-secret e content-type certos");
@@ -334,7 +338,7 @@ const cenarios = [
       if (!j) return;
       v.ok(inv.segredo === SEGREDO && inv.tipo === "application/json", "com o segredo e como application/json");
       v.ok(chaves(j) === "addons,agent,collected_at,integrations,system,updates,usb", `chaves de topo: ${chaves(j)}`);
-      v.ok(j.agent === "0.6.0" && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(j.collected_at), "agent e collected_at");
+      v.ok(j.agent === "0.7.0" && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(j.collected_at), "agent e collected_at");
       const s = j.system || {};
       v.ok(chaves(s) === "arch,core,host,ipv4,machine,os,supervisor", `chaves de system: ${chaves(s)}`);
       v.ok(isDeepStrictEqual(s.core, { version: "2026.9.3", version_latest: "2026.9.4" }), "system.core");
@@ -790,7 +794,9 @@ const cenarios = [
       const casa = novaCasa();
       const caidos = () => relay.pedidos.filter((p) => p.caiu && p.caminho === `/agent/${UUID}/heartbeat`).length;
       await esperar(() => caidos() >= 6, 20000);
-      const moldes = pedidosSup("POST", "/core/api/template").length; // nenhum: nem o do inventário, nem o do painel
+      // Nenhum: nem o do inventário, nem o do painel (o dos avisos é à parte
+      // do batimento, e esse corre).
+      const moldes = pedidosSup("POST", "/core/api/template").filter((p) => !ehMoldeAvisos(p)).length;
       const hw = pedidosSup("GET", "/hardware/info").length;
       v.ok(moldes === 0 && hw === 0, `sem batimento, nenhuma recolha (${moldes} moldes e ${hw} GET /hardware/info em ${caidos()} batimentos falhados)`);
       relay.estado.emBaixo = false;
@@ -1191,7 +1197,7 @@ const cenarios = [
       if (!j) return;
       v.ok(p.segredo === SEGREDO && p.tipo === "application/json", "com o segredo e como application/json");
       v.ok(chaves(j) === "agent,collected_at,painel", `chaves de topo: ${chaves(j)}`);
-      v.ok(j.agent === "0.6.0" && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(j.collected_at), "agent e collected_at");
+      v.ok(j.agent === "0.7.0" && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(j.collected_at), "agent e collected_at");
       v.ok(isDeepStrictEqual(j.painel, painelExemplo()), "o painel é o objeto que o Core devolveu, sem tirar nem pôr");
       const molde = moldesPainel()[0];
       v.ok(molde && json(molde.corpo).template.includes("tojson") && json(molde.corpo).template.includes("'mobile_app'"),
@@ -1496,6 +1502,58 @@ const cenarios = [
       const r = casa.linhas().filter((l) => l.includes("Nos últimos 5 batimentos"));
       v.ok(r[0] && r[0].includes("5 de 5 batimentos aceites · painel enviado 1× (0 com mudanças) · 1 inventário · 0 comandos · 0 cópias entregues."), `o primeiro: ${r[0] || "—"}`);
       v.ok(r[1] && r[1].includes("5 de 5 batimentos aceites · painel enviado 0× (0 com mudanças) · 0 inventários"), `o segundo recomeça a contar: ${r[1] || "—"}`);
+    },
+  },
+  // 0.7.0: os avisos da casa — o molde de 10 em 10 s (aqui de 1 em 1), um
+  // pedido ao relay só quando um aviso aparece, nada enquanto dura, e outra
+  // vez quando volta depois de passar a janela de repetição.
+  {
+    n: 51,
+    nome: "(0.7.0) Avisos da casa: um aviso novo vai ao relay uma vez, com tipo, nome e divisão; enquanto dura não se repete; volta depois de passar e reaparecer",
+    async correr(v) {
+      const FUMO = { k: "binary_sensor.fumo_cozinha", c: "smoke", n: "Detetor de fumo", a: "Cozinha" };
+      sup.estado.avisos = [];
+      const casa = novaCasa({ env: ["DOMNEX_AVISOS=1", "DOMNEX_AVISOS_REPETIR=3"] });
+      await esperar(() => moldesAvisos().length >= 3, 15000);
+      v.ok(avisosEnviados().length === 0, `sem avisos, nada ao relay (${moldesAvisos().length} moldes)`);
+      sup.estado.avisos = [FUMO];
+      const p = await esperar(() => avisosEnviados()[0], 10000);
+      const j = p ? json(p.corpo) : null;
+      v.ok(j && j.agent === "0.7.0" && isDeepStrictEqual(j.avisos, [FUMO]), `o aviso foi ao relay tal como o Core o deu (${p ? p.corpo : "—"})`);
+      v.ok(p && p.segredo === SEGREDO, "com o segredo da casa");
+      const m = moldesAvisos().length;
+      await esperar(() => moldesAvisos().length >= m + 4, 15000);
+      v.ok(avisosEnviados().length === 1, `enquanto dura, não se repete (${avisosEnviados().length} pedidos em ${moldesAvisos().length - m} passagens)`);
+      const estado = json(casa.ler("avisos.json") || "null");
+      v.ok(estado && isDeepStrictEqual(estado.ativos, [FUMO.k]), `o estado fica em $DATA/avisos.json (${casa.ler("avisos.json")})`);
+      sup.estado.avisos = [];
+      await new Promise((r) => setTimeout(r, 4500));
+      sup.estado.avisos = [FUMO];
+      await esperar(() => avisosEnviados().length >= 2, 10000);
+      v.ok(avisosEnviados().length === 2, `passou e voltou depois da janela de repetição: outro aviso (${avisosEnviados().length})`);
+      v.ok(casa.linhas().some((l) => l.includes("Aviso da casa enviado a 2 telemóveis: Detetor de fumo (smoke).")), "uma linha no registo por aviso enviado");
+      v.linhas(casa, /[Aa]viso/);
+    },
+  },
+  {
+    n: 52,
+    nome: "(0.7.0) Avisos da casa com o relay em baixo → tenta de novo na passagem seguinte; casa sem Plus (402) → uma linha e não insiste",
+    async correr(v) {
+      const JANELA = { k: "binary_sensor.janela_sala", c: "open", n: "Janela da sala", a: "Sala" };
+      sup.estado.avisos = [JANELA];
+      relay.estado.statusAvisos = 503;
+      const casa = novaCasa({ env: ["DOMNEX_AVISOS=1"] });
+      await esperar(() => avisosEnviados().length >= 3, 15000);
+      v.ok(avisosEnviados().length >= 3, `com 503, volta a tentar a cada passagem (${avisosEnviados().length} tentativas)`);
+      relay.estado.statusAvisos = 402;
+      const n = avisosEnviados().length;
+      await esperar(() => avisosEnviados().length > n, 5000);
+      const m = moldesAvisos().length;
+      await esperar(() => moldesAvisos().length >= m + 3, 10000);
+      v.ok(avisosEnviados().length === n + 1, `com 402, não insiste (${avisosEnviados().length - n} pedido depois do 503)`);
+      const plano = casa.linhas().filter((l) => l.includes("não tem o Plus ativo"));
+      v.ok(plano.length === 1, `uma linha a dizer que a casa não tem o Plus (${plano.length})`);
+      v.linhas(casa, /[Aa]viso/);
     },
   },
   {

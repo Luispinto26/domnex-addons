@@ -6,6 +6,7 @@
 //   POST /agent/<uuid>/heartbeat         batimento (recado antigo + fila)
 //   POST /agent/<uuid>/inventory         inventário
 //   POST /agent/<uuid>/painel            painel (0.4.0)
+//   POST /agent/<uuid>/avisos            avisos da casa (0.7.0)
 //   POST /agent/<uuid>/commands/<id>     resultado de um comando
 //   POST /backup/<uuid>/url | /done      carteiro das cópias
 //   PUT  /r2/<chave>                     o "cofre" (o PUT direto ao R2)
@@ -43,6 +44,9 @@ function estadoInicial() {
     // O código com que se responde ao painel: 400 é um relay anterior à
     // rota (o "Malformed agent path" do relay real).
     statusPainel: 200,
+    // O código com que se responde aos avisos da casa (0.7.0): 402 é uma
+    // casa sem Plus, 503 o relay em baixo.
+    statusAvisos: 200,
   };
 }
 
@@ -71,7 +75,7 @@ function criarRelay({ publico = "http://host.docker.internal:18431" } = {}) {
     }
 
     // O resto é da casa: o segredo tem de bater certo.
-    const doAgente = /^\/agent\/([a-f0-9]{32})\/(heartbeat|inventory|painel|commands\/(\d+))$/.exec(caminho);
+    const doAgente = /^\/agent\/([a-f0-9]{32})\/(heartbeat|inventory|painel|avisos|commands\/(\d+))$/.exec(caminho);
     const doCofre = /^\/backup\/([a-f0-9]{32})\/(url|done)$/.exec(caminho);
     if ((doAgente || doCofre) && (req.headers["x-backup-secret"] !== s.segredo || (doAgente || doCofre)[1] !== s.uuid)) {
       return json(403, { error: "forbidden" });
@@ -103,6 +107,13 @@ function criarRelay({ publico = "http://host.docker.internal:18431" } = {}) {
         return json(400, { error: "malformed" });
       }
       return json(s.statusPainel, s.statusPainel === 200 ? { ok: true } : { error: "x" });
+    }
+    if (req.method === "POST" && doAgente && doAgente[2] === "avisos") {
+      if (corpo === undefined || !corpo || typeof corpo.agent !== "string" || !Array.isArray(corpo.avisos)) {
+        return json(400, { error: "malformed" });
+      }
+      if (s.statusAvisos !== 200) return json(s.statusAvisos, { error: s.statusAvisos === 402 ? "plan_required" : "x" });
+      return json(200, { push: { sent: 2, failed: 0, skipped: 0, removed: 0 }, avisos: corpo.avisos.length });
     }
     if (req.method === "POST" && doAgente && doAgente[3]) {
       return json(s.statusResultado, s.statusResultado === 200 ? { ok: true } : { error: "x" });

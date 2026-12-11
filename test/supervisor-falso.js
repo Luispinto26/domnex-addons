@@ -53,6 +53,8 @@ function estadoInicial() {
     // O molde do painel: o objeto que o Core devolve (texto, como no Core
     // real), ou {status, message} em painelErro para o Core o recusar.
     painel: painelExemplo(),
+    // Os avisos da casa ativos agora (0.7.0): o que o molde dos avisos devolve.
+    avisos: [],
     painelErro: null,
     token: TOKEN,
     // Enquanto for true, tudo o que é /core/api/* responde 502 — é o que o
@@ -204,6 +206,10 @@ function criarSupervisor() {
         if (typeof t === "string" && t.includes("Painel DOMNEX")) {
           if (s.painelErro) return jsonCore(s.painelErro.status, { message: s.painelErro.message });
           return { status: 200, tipo: "text/plain; charset=utf-8", corpo: typeof s.painel === "string" ? s.painel : JSON.stringify(s.painel) };
+        }
+        // O molde dos avisos da casa (0.7.0).
+        if (typeof t === "string" && t.includes("'avisos': ns.a")) {
+          return { status: 200, tipo: "text/plain; charset=utf-8", corpo: JSON.stringify({ v: 1, avisos: s.avisos }) };
         }
         if (typeof t !== "string" || !t.includes("states.update") || !t.includes("tojson")) {
           return jsonCore(400, { message: "Error rendering template: molde inesperado" });

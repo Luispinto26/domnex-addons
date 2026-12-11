@@ -1,6 +1,13 @@
 # Domnex Agente
 
-O agente local da Domnex numa casa. Faz três coisas, e só estas:
+O agente local da Domnex numa casa. Faz quatro coisas, e só estas:
+
+- **Os avisos da casa** (desde a 0.7.0) — de 10 em 10 segundos vê se há
+  fumo, gás, monóxido, uma fuga de água ou o alarme disparado e, com a casa
+  vazia, uma porta ou janela aberta ou uma fechadura destrancada numa
+  divisão. Cada aviso novo segue para a consola, que o manda por push aos
+  telemóveis da casa (só em casas com o Plus). Não se repete enquanto dura,
+  nem antes de 10 minutos.
 
 - **O batimento** — de minuto em minuto diz à consola "estou vivo, o Home
   Assistant é a versão X" e pergunta se o operador deixou alguma coisa para
@@ -50,6 +57,10 @@ Tudo vai autenticado pelo segredo desta casa.
   como está no HA, se está ligado, desligado ou indisponível, a última vez
   que correu, quantas execuções correm agora e o modo. Os nomes saem como
   estão — se tiverem nomes de pessoas ou de divisões, saem com eles.
+- Nos avisos da casa (desde a 0.7.0), só quando um aparece: o entity_id,
+  o tipo (fumo, gás, monóxido, água, alarme, aberta, destrancada), o nome
+  e a divisão como estão no HA. Se há ou não pessoas em casa não sai:
+  decide-se na casa, e só se nota por chegar um aviso de porta aberta.
 - O resultado de cada comando, e o ficheiro da cópia.
 
 **Não sai**: as opções dos add-ons (palavras-passe incluídas — o agente lê

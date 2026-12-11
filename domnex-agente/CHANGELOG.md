@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.7.0 — por publicar
+
+- **Os avisos da casa chegam ao telemóvel.** De 10 em 10 segundos, num
+  processo à parte do batimento, o agente pergunta ao Home Assistant o que
+  está a acontecer: fumo, gás, monóxido de carbono, fuga de água e um
+  alarme disparado contam sempre; com a casa vazia (nenhuma pessoa em
+  casa), também uma porta ou janela aberta e uma fechadura destrancada —
+  só as que estão numa divisão, para as do carro não contarem. Cada aviso
+  novo vai à consola (`POST /agent/<uuid>/avisos`), que manda o push a
+  todos os telemóveis da casa. Enquanto dura não se repete, e o mesmo aviso
+  não volta antes de 10 minutos. Baterias, aparelhos sem ligação e cópias
+  ficam no sininho da app.
+- O estado fica em `/data/avisos.json`: atualizar ou reiniciar o agente não
+  repete o que já se mandou.
+- Sem o Plus ativo a consola responde 402: uma linha no registo, e não se
+  insiste.
+
 ## 0.6.0 — por publicar
 
 - **O registo diz o que se passa.** O que saiu (o inventário, com as
