@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.1 — por publicar
+
+- **O aviso do alarme diz o que o disparou.** Com o Alarmo, o aviso leva o
+  nome e a divisão do sensor que disparou o alarme (o primeiro de
+  `open_sensors`), e o push passa a dizer «Porta da Entrada (Entrada)
+  disparou o alarme.» em vez do nome do painel («Alarmo»). Sem sensor
+  (outro alarme), a consola diz «O alarme da casa disparou.».
+
 ## 0.7.0 — por publicar
 
 - **Os avisos da casa chegam ao telemóvel.** De 10 em 10 segundos, num

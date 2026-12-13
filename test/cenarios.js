@@ -26,7 +26,9 @@ const { criarRelay, UUID, SEGREDO } = require("./relay-falso");
 
 const RAIZ = path.resolve(__dirname, "..");
 const PASTA_ADDON = path.join(RAIZ, "domnex-agente");
-const IMAGEM = process.env.IMAGEM || "domnex-agente:0.7.0-teste";
+// A versão do agente, como está no config.yaml (e no AGENT_VERSION do run.sh).
+const VERSAO = /^version:\s*"([^"]+)"/m.exec(fs.readFileSync(path.join(PASTA_ADDON, "config.yaml"), "utf8"))[1];
+const IMAGEM = process.env.IMAGEM || "domnex-agente:" + VERSAO + "-teste";
 const BASE = process.env.BUILD_FROM || "ghcr.io/home-assistant/amd64-base:latest";
 const HOST = process.env.HOST_DOCKER || "host.docker.internal";
 const CODIGO = "INST-ABCD-EFGH";
@@ -306,7 +308,7 @@ const cenarios = [
       await esperar(() => batimentos().length >= b6 + 5, 10000);
       v.ok(relay.pedidos.every((p) => p.segredo !== velho), "com segredo nas opções e em /data/secret, ganha o das opções");
       const b = batimentos()[0];
-      v.ok(b && isDeepStrictEqual(json(b.corpo), { version: "2026.9.3", latest: "2026.9.4", agent: "0.7.0" }),
+      v.ok(b && isDeepStrictEqual(json(b.corpo), { version: "2026.9.3", latest: "2026.9.4", agent: VERSAO }),
         "corpo do batimento = {version, latest, agent}");
       v.ok(b && chaves(json(b.corpo)) === "agent,latest,version", "sem campos a mais no batimento");
       v.ok(b && b.segredo === SEGREDO && b.tipo === "application/json", "x-backup-secret e content-type certos");
@@ -338,7 +340,7 @@ const cenarios = [
       if (!j) return;
       v.ok(inv.segredo === SEGREDO && inv.tipo === "application/json", "com o segredo e como application/json");
       v.ok(chaves(j) === "addons,agent,collected_at,integrations,system,updates,usb", `chaves de topo: ${chaves(j)}`);
-      v.ok(j.agent === "0.7.0" && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(j.collected_at), "agent e collected_at");
+      v.ok(j.agent === VERSAO && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(j.collected_at), "agent e collected_at");
       const s = j.system || {};
       v.ok(chaves(s) === "arch,core,host,ipv4,machine,os,supervisor", `chaves de system: ${chaves(s)}`);
       v.ok(isDeepStrictEqual(s.core, { version: "2026.9.3", version_latest: "2026.9.4" }), "system.core");
@@ -1197,7 +1199,7 @@ const cenarios = [
       if (!j) return;
       v.ok(p.segredo === SEGREDO && p.tipo === "application/json", "com o segredo e como application/json");
       v.ok(chaves(j) === "agent,collected_at,painel", `chaves de topo: ${chaves(j)}`);
-      v.ok(j.agent === "0.7.0" && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(j.collected_at), "agent e collected_at");
+      v.ok(j.agent === VERSAO && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(j.collected_at), "agent e collected_at");
       v.ok(isDeepStrictEqual(j.painel, painelExemplo()), "o painel é o objeto que o Core devolveu, sem tirar nem pôr");
       const molde = moldesPainel()[0];
       v.ok(molde && json(molde.corpo).template.includes("tojson") && json(molde.corpo).template.includes("'mobile_app'"),
@@ -1519,7 +1521,7 @@ const cenarios = [
       sup.estado.avisos = [FUMO];
       const p = await esperar(() => avisosEnviados()[0], 10000);
       const j = p ? json(p.corpo) : null;
-      v.ok(j && j.agent === "0.7.0" && isDeepStrictEqual(j.avisos, [FUMO]), `o aviso foi ao relay tal como o Core o deu (${p ? p.corpo : "—"})`);
+      v.ok(j && j.agent === VERSAO && isDeepStrictEqual(j.avisos, [FUMO]), `o aviso foi ao relay tal como o Core o deu (${p ? p.corpo : "—"})`);
       v.ok(p && p.segredo === SEGREDO, "com o segredo da casa");
       const m = moldesAvisos().length;
       await esperar(() => moldesAvisos().length >= m + 4, 15000);
@@ -1553,6 +1555,23 @@ const cenarios = [
       v.ok(avisosEnviados().length === n + 1, `com 402, não insiste (${avisosEnviados().length - n} pedido depois do 503)`);
       const plano = casa.linhas().filter((l) => l.includes("não tem o Plus ativo"));
       v.ok(plano.length === 1, `uma linha a dizer que a casa não tem o Plus (${plano.length})`);
+      v.linhas(casa, /[Aa]viso/);
+    },
+  },
+  // 0.7.1: no alarme vai também o sensor que o disparou (o open_sensors do
+  // Alarmo), para o push não dizer só o nome do painel.
+  {
+    n: 53,
+    nome: "(0.7.1) Alarme disparado → o molde lê o open_sensors do Alarmo, e o sensor e a sua divisão vão ao relay em s e sa",
+    async correr(v) {
+      const ALARME = { k: "alarm_control_panel.alarmo", c: "alarm", n: "Alarmo", a: "", s: "Porta da Entrada", sa: "Entrada" };
+      sup.estado.avisos = [ALARME];
+      const casa = novaCasa({ env: ["DOMNEX_AVISOS=1"] });
+      const p = await esperar(() => avisosEnviados()[0], 15000);
+      const j = p && json(p.corpo);
+      v.ok(j && j.agent === VERSAO && isDeepStrictEqual(j.avisos, [ALARME]), `o alarme foi ao relay com o sensor (${p ? p.corpo : "—"})`);
+      const molde = (json((moldesAvisos()[0] || {}).corpo) || {}).template || "";
+      v.ok(molde.includes("open_sensors") && molde.includes("'s':") && molde.includes("'sa':"), "o molde lê o open_sensors e manda s e sa");
       v.linhas(casa, /[Aa]viso/);
     },
   },

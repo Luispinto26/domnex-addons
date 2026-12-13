@@ -13,7 +13,7 @@ recente. Da raiz do repositório:
 node test/cenarios.js
 ```
 
-Constrói a imagem `domnex-agente:0.6.0-teste` a partir de `domnex-agente/`
+Constrói a imagem `domnex-agente:<versão>-teste` a partir de `domnex-agente/`
 (base `ghcr.io/home-assistant/amd64-base:latest`) e corre os cenários um a
 um. Demora uns 9 minutos. Sai com 0 se todos passarem.
 
@@ -154,3 +154,9 @@ Os do registo da 0.6.0 (o que sai, o que chega, como está a ligação):
     comandos e cópias, e recomeça a contar.
 51. O Core (502) e o Supervisor (401) deixam de responder e voltam → uma
     linha para cada coisa e outra quando volta, nada a cada tentativa.
+
+Os dos avisos da casa (0.7.0 e 0.7.1):
+
+52. (0.7.0) Avisos com o relay em baixo e sem o Plus.
+53. (0.7.1) Alarme disparado → o nome e a divisão do sensor que o disparou
+    (o `open_sensors` do Alarmo) vão ao relay em `s` e `sa`.

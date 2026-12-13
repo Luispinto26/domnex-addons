@@ -73,7 +73,7 @@ RESUMO_TICKS="${DOMNEX_RESUMO:-60}"
 # segundos (10 min).
 AVISOS_SECONDS="${DOMNEX_AVISOS:-10}"
 AVISOS_REPETIR="${DOMNEX_AVISOS_REPETIR:-600}"
-AGENT_VERSION="0.7.0"
+AGENT_VERSION="0.7.1"
 STATE="$DATA/last_uploaded"
 
 # O registo escreve no descritor 4, que o arranque abre como cópia do stdout
@@ -1428,6 +1428,11 @@ batimento() {
 # no HA não conta, como no sininho da app. Baterias, aparelhos sem ligação e cópias não: são
 # do sininho da app, não de acordar ninguém.
 #
+# No alarme (0.7.1) vai também o sensor que o disparou: o Alarmo põe-no em
+# open_sensors ({entity_id: "open"}) quando dispara; vai o nome e a divisão
+# do primeiro em `s` e `sa`, vazios quando não há (outro alarme que não o
+# Alarmo). O nome do painel («Alarmo») não diz nada a quem recebe o push.
+#
 # O molde devolve os avisos ativos agora; o agente compara com os da passagem
 # anterior e só manda os que apareceram. O texto não sai daqui: vai o tipo,
 # o nome e a divisão, e a frase faz-se no relay (src/avisos.ts no
@@ -1447,7 +1452,9 @@ molde_avisos() {
 {%- endif -%}
 {%- endfor -%}
 {%- for s in states.alarm_control_panel | selectattr('state', 'eq', 'triggered') if not is_hidden_entity(s.entity_id) -%}
-{%- set ns.a = ns.a + [{'k': s.entity_id, 'c': 'alarm', 'n': s.name, 'a': area_name(s.entity_id) or ''}] -%}
+{%- set os = s.attributes.open_sensors if s.attributes.open_sensors is mapping else {} -%}
+{%- set e = (os | list | first) if os else '' -%}
+{%- set ns.a = ns.a + [{'k': s.entity_id, 'c': 'alarm', 'n': s.name, 'a': area_name(s.entity_id) or '', 's': (state_attr(e, 'friendly_name') or '') if e else '', 'sa': (area_name(e) or '') if e else ''}] -%}
 {%- endfor -%}
 {%- if vazia -%}
 {%- for s in states.lock | selectattr('state', 'in', ['unlocked', 'open']) if not is_hidden_entity(s.entity_id) and area_name(s.entity_id) -%}
